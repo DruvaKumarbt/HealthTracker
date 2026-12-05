@@ -13,7 +13,7 @@ Claude Code (Claude Sonnet 5.5) in the Claude desktop app, working in this repos
 | Data/sync | Wrote the SQLite schema, repositories, outbox, mock API, `SyncEngine`, lifecycle binding, and tests. Later rewrote the outbox, engine and mock server in a simpler form at the author's request (see below). |
 | Health integration | Wrote the provider interface, three-dialect mock provider, importer, and tests. |
 | UI | Wrote the tab shell, dashboard, weight screens, dev panel, chart, shared components, and UI tests. |
-| Tooling | Installed dependencies, set up Jest (NetInfo mock, in-memory SQLite via better-sqlite3), debugged the iOS SPM build, ran the app in the simulator. |
+| Tooling | Installed dependencies, set up Jest (NetInfo mock, in-memory SQLite via better-sqlite3), debugged the iOS build (SPM, later switched to CocoaPods), ran the app in the simulator. |
 | Docs | Drafted this README, the diagram and this log. |
 
 ## Significant AI suggestions (architectural)
@@ -34,6 +34,7 @@ Trade-off accepted: the server can no longer detect that two edits were made wit
 
 ## Mistakes made by the AI during the session (found and corrected)
 1. **Wrong build tool.** Ran `pod install` and "repaired" the Podfile, but this project uses React Native 0.88's Swift Package Manager setup where the Podfile is intentionally stripped. The change polluted `project.pbxproj`. Reverted from git and removed the generated Pods artifacts; the correct flow is `npx react-native spm scaffold` / `update`.
+   *Update:* the project was later moved to plain CocoaPods deliberately (`spm deinit`, stock Podfile from a fresh 0.88.1 template, `pod install`), built and run in the simulator, so the Podfile is no longer stripped.
 2. **Dependency that did not build.** `react-native-screens` failed to compile under SPM, so React Navigation was dropped.
 3. **Placeholder code left in first drafts.** Two files contained nonsense stubs (`importerConnect`, `servicesRef`/`useServicesRepo`) written mid-edit. Caught on review of the code and rewritten before running.
 4. **UX bug found only by running the app.** Toggling "Device offline" did not update the banner until something else triggered a sync. Fixed by triggering the engine on toggle.

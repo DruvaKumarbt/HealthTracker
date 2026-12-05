@@ -24,23 +24,23 @@ A React Native (0.88, React 19) app for tracking health and fitness progress, bu
 
 ## Setup
 
-Requirements: Node ≥ 22.11, Xcode with an iOS simulator. The iOS project uses **React Native 0.88's Swift Package Manager integration, not CocoaPods**. Do not run `pod install`.
+Requirements: Node ≥ 22.11, Xcode with an iOS simulator, CocoaPods. The iOS project uses standard **CocoaPods** (no extra setup steps).
 
 ```bash
 npm install
-npx react-native spm scaffold   # generates Package.swift for libs without SPM support (NetInfo)
-npx react-native spm update     # refreshes autolinking / codegen
-npm run ios                     # or open ios/HealthTracker.xcodeproj in Xcode
+cd ios && pod install && cd ..   # if CocoaPods complains about encoding: export LANG=en_US.UTF-8
+npm start                        # Metro bundler (keep running)
+npm run ios                      # or open ios/HealthTracker.xcworkspace in Xcode
 ```
 
 ```bash
-npm test          # 51 tests, runs in Node (no simulator needed)
+npm test          # 53 tests, runs in Node (no simulator needed)
 npx tsc --noEmit  # typecheck
 npm run lint      # 0 errors; some style warnings (no-void, inline styles)
 ```
 
 Notes:
-- Scaffolded manifests live in `node_modules`; persist them with `npx patch-package @react-native-community/netinfo` (not done yet) or re-run `spm scaffold` after a fresh install.
+- Open `ios/HealthTracker.xcworkspace` (not the `.xcodeproj`) when using Xcode directly.
 - Only iOS (iPhone 17 simulator) was run. Android code paths exist (op-sqlite and NetInfo are cross-platform) but were not built or tested.
 - First run: Dashboard → **Connect health data** (or Dev panel → *Connect & import*). Use the **Dev panel** tab to simulate offline, 503s, lost responses, duplicate requests, slow responses, provider failure, invalid samples, and to load ~3 years of demo data.
 
@@ -74,12 +74,12 @@ Notes:
 
 | Decision | Why | Trade-off |
 |---|---|---|
-| **SQLite (op-sqlite)** over MMKV/AsyncStorage | Indexed range queries, keyset pagination and transactions; scales to years of data without loading blobs into JS. A transaction gives "row + outbox op" atomicity. | Native module (needs the SPM scaffold step); more code than a key-value store. |
+| **SQLite (op-sqlite)** over MMKV/AsyncStorage | Indexed range queries, keyset pagination and transactions; scales to years of data without loading blobs into JS. A transaction gives "row + outbox op" atomicity. | Native module (needs a native rebuild); more code than a key-value store. |
 | **Outbox pattern** (one row per record) | A mutation is durable the moment it is committed locally; the network is an optimization, not a dependency. One row per record means a newer edit just replaces the older snapshot, so there is no ordering or merging logic. | Intermediate edits are not uploaded one by one; only the latest snapshot is. Fine for last-write-wins. |
 | **TanStack Query for reads** | The "server" for the UI is local SQLite; Query gives caching, invalidation and loading/error states for free. Sync status needs no library: React's `useSyncExternalStore` subscribes to the engine. | Query is used with `staleTime: Infinity` and manual invalidation, which is unusual and must be understood. |
 | **Interfaces at the boundaries** (`ApiClient`, `HealthDataProvider`, `SqlDb`) | The mock and real implementations are interchangeable; tests run the production SQL in memory (better-sqlite3). | Slight indirection. |
 | **Hand-rolled SVG chart** | Input is already bucketed to ≤ ~90 points, so a simple `Polyline`/`Rect` chart is enough and avoids a heavy dependency. | No axes labels, tooltips, pan/zoom. |
-| **No React Navigation** | `react-native-screens` failed to compile under RN 0.88's SPM setup, and a 3-tab app doesn't need a navigation library for this assignment. | No deep links, back stack or transitions. Revisit when the library supports SPM. |
+| **No React Navigation** | `react-native-screens` failed to compile in an earlier SPM-based setup (not retried on CocoaPods), and a 3-tab app doesn't need a navigation library for this assignment. | No deep links, back stack or transitions. Revisit if the app grows beyond three tabs. |
 | **Client-generated UUIDs (v7-shaped)** | Offline creates need a stable identity before the server sees them; time-ordered ids are index-friendly. | Not a real crypto UUID; collision resistance relies on `Math.random`. |
 
 ## State-management approach
@@ -187,7 +187,7 @@ Handled by one `StateView` primitive plus the sync banner:
 
 ## Testing strategy
 
-51 tests, all running in Node with the production SQL executed against in-memory SQLite:
+53 tests, all running in Node with the production SQL executed against in-memory SQLite:
 
 - **Domain (14):** normalization across dialects and units, bad samples, deterministic external ids, which-row-is-shown rules, order independence, last-write-wins, aggregation and bucketing, goal progress.
 - **Sync (20):** offline queue, one upload per record, tombstones, an edit made during an upload, backoff growth and cap (fake timers), lost response, duplicate requests, 4xx failure and retry, restart after a kill, one sync at a time, both conflict winners, pull vs a queued edit, stale pulls, remote creates, the 10:01–10:04 scenario, keyset pagination, idempotent device import.
@@ -203,7 +203,7 @@ Not covered by automated tests: screens wired to the real services, the op-sqlit
 - LWW with client timestamps and no version numbers (simple, explainable) over server versions/HLC, which would detect concurrent edits instead of silently picking one.
 - One outbox row per record (latest snapshot) over a full log of operations: simpler, but the server never sees intermediate edits.
 - UTC days for bucketing (deterministic, testable) over local-time days; a user near midnight in a non-UTC zone may see a measurement on an adjacent day.
-- Hand-rolled chart and no navigation library over richer UX, to stay within the time box and avoid SPM-incompatible dependencies.
+- Hand-rolled chart and no navigation library over richer UX, to stay within the time box and avoid extra native dependencies.
 
 ## Known limitations
 
@@ -213,7 +213,6 @@ Not covered by automated tests: screens wired to the real services, the op-sqlit
 - Pull is not paginated; the date field is text (`YYYY-MM-DD`), not a picker.
 - `better-sqlite3` is a dev dependency used only by tests.
 - Several flows were not exercised by hand (see Status); `npm run lint` reports warnings (style rules such as `no-void`).
-- The NetInfo SPM manifest is generated into `node_modules` and is not yet persisted with `patch-package`.
 
 ## What I would improve with more time
 
@@ -221,7 +220,7 @@ Not covered by automated tests: screens wired to the real services, the op-sqlit
 2. Measure: seed 3+ years, profile import, dashboard query and list scrolling; add rollup tables and batch the importer.
 3. Server-assigned versions / HLC; pagination for pull; proper auth and multi-device flow.
 4. OS background sync (BGTaskScheduler / WorkManager) and notifications for failed syncs.
-5. Navigation library once SPM-compatible; chart interaction (tooltips, zoom); goal editing; accessibility pass.
+5. Navigation library; chart interaction (tooltips, zoom); goal editing; accessibility pass.
 6. Integration tests for screens with the real services, and an end-to-end test (Detox/Maestro) for the offline flow.
 
 ## Assumptions
@@ -236,7 +235,7 @@ Built with Claude Code (Claude Sonnet 5.5). Full detail in [docs/ai-log.md](docs
 
 - **Used for:** planning, almost all source and test code, build/tooling debugging, and drafting this documentation, under the author's direction (the author approved the plan and chose op-sqlite and iOS-only verification).
 - **Significant AI-originated design choices:** outbox with in-transaction writes, idempotency keys, conflict policy, device-data-stays-local, hand-rolled chart, dropping React Navigation.
-- **AI mistakes found and corrected during the session:** used CocoaPods on an SPM project (reverted), picked a dependency that didn't build (dropped), left placeholder code in two drafts (removed on review), shipped a banner bug that only running the app revealed (fixed).
+- **AI mistakes found and corrected during the session:** ran `pod install` on what was then an SPM project (reverted; the project was later moved to CocoaPods deliberately, on its own branch), picked a dependency that didn't build (dropped), left placeholder code in two drafts (removed on review), shipped a banner bug that only running the app revealed (fixed).
 - **Simplification pass:** after a first, more elaborate version (version numbers, 409 conflict handling, op-merging rules, an in-flight state, zustand), the author asked for something easier to explain. The sync design was cut down to the model above; see the log for what was removed.
 - **Validation performed:** 51 passing tests, clean typecheck, and manual simulator runs of import, offline add, edit, delete, validation and kill/relaunch.
 - **Author's own review, changes and rejections:** to be completed by the author in `docs/ai-log.md` before submission. This README does not claim any review that has not happened.
