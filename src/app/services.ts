@@ -7,7 +7,6 @@ import {OutboxRepo} from '../data/db/outboxRepo';
 import {SyncStateRepo} from '../data/db/syncStateRepo';
 import {SqlDb} from '../data/db/types';
 import {MockHealthProvider} from '../integrations/health/mockProvider';
-import {useSyncStore} from '../state/syncStore';
 import {bindLifecycle, netInfoSource} from '../sync/lifecycle';
 import {SyncEngine} from '../sync/syncEngine';
 import {newId} from '../util/id';
@@ -38,13 +37,13 @@ export async function createServices(queryClient: QueryClient): Promise<Services
   const flags = {online: true, simulatedOffline: false};
 
   const engine = new SyncEngine({
-    db, api, outbox, measurements: repo, syncState, clock,
+    db, api, outbox, syncState, clock,
     isOnline: () => flags.online && !flags.simulatedOffline,
   });
 
-  engine.subscribe(status => {
-    useSyncStore.setState(status);
-    if (status.phase !== 'syncing') {
+  // Whenever a sync round ends, re-read the screens: a pull may have changed the data.
+  engine.subscribe(() => {
+    if (engine.getStatus().phase !== 'syncing') {
       void queryClient.invalidateQueries({queryKey: ['m']});
     }
   });
@@ -58,7 +57,7 @@ export async function createServices(queryClient: QueryClient): Promise<Services
         }),
     },
   });
-  void engine.start(); // recovers interrupted ops, then syncs; UI doesn't wait on the network
+  void engine.trigger(); // anything left in the outbox by a previous run goes out now; the UI doesn't wait
 
   return {db, repo, outbox, api, engine, provider, flags, dispose: () => { lifecycle.dispose(); engine.dispose(); }};
 }

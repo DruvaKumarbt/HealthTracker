@@ -13,13 +13,13 @@ flowchart TB
 
   subgraph State["State (src/state)"]
     RQ["TanStack Query<br/>(reads from SQLite, invalidated on write/sync)"]
-    ZS["zustand<br/>(sync status only)"]
+    SS["useSyncStatus<br/>(reads the engine)"]
   end
 
   subgraph Core["Core"]
     Repo["MeasurementRepo<br/>create / update / remove / listPage / inRange"]
-    Outbox["OutboxRepo<br/>durable pending ops"]
-    Engine["SyncEngine<br/>single-flight, backoff, idempotency, conflicts"]
+    Outbox["OutboxRepo<br/>one row per record to upload"]
+    Engine["SyncEngine<br/>one sync at a time, backoff, idempotency, last-write-wins"]
     Life["lifecycle.ts<br/>AppState + NetInfo"]
   end
 
@@ -41,10 +41,10 @@ flowchart TB
   Dash --> RQ
   Weight --> RQ
   Dev --> Engine
-  Banner --> ZS
+  Banner --> SS
   RQ --> Repo
   RQ --> Agg
-  Repo -- "one transaction:<br/>row + outbox op" --> SQLite
+  Repo -- "one transaction:<br/>row + outbox row" --> SQLite
   Repo --> Outbox
   Outbox --> SQLite
   Engine --> Outbox
@@ -52,7 +52,7 @@ flowchart TB
   Engine --> Conf
   Engine -- "push (opId)" --> API
   API -- "pull (cursor)" --> Engine
-  Engine --> ZS
+  Engine --> SS
   Life -- "foreground / back online" --> Engine
   Prov --> Mock
   Mock -- "raw vendor samples" --> Imp
@@ -67,7 +67,7 @@ User taps Save
    │
    ▼
 MeasurementRepo.create/update/remove
-   │  one SQLite transaction: measurements row + outbox op
+   │  one SQLite transaction: measurements row + its outbox row
    ▼
 UI re-reads from SQLite (optimistic; "Pending sync" tag)
    │
@@ -75,13 +75,12 @@ UI re-reads from SQLite (optimistic; "Pending sync" tag)
 SyncEngine.trigger() ── offline? ──► stop, banner says "saved on this device"
    │ online
    ▼
-push head op per entity (opId = idempotency key)
-   ├─ ok         → delete op, rebase later ops, mark row synced
-   ├─ 409        → resolveVersionConflict (newer updatedAt wins; tie → local)
-   ├─ 4xx        → op "failed", visible in banner, user can retry
-   └─ network/5xx→ exponential backoff + jitter, timer re-arms
+push each outbox row (opId = idempotency key)
+   ├─ ok         → delete the row, keep the server's copy, mark record synced
+   ├─ 4xx        → row marked "failed", visible in banner, user can retry
+   └─ network/5xx→ stop, exponential backoff + jitter, timer retries later
    ▼
-pull since cursor → apply only if newer AND no unsynced local edit
+pull since cursor → apply only if newer (updatedAt) AND no outbox row for that record
 ```
 
 ## Read path

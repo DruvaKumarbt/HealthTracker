@@ -1,9 +1,9 @@
 import {ApiClient, ApiError} from '../data/api/types';
-import {Clock, MeasurementRepo, toPayload} from '../data/db/measurementRepo';
+import {saveServerCopy} from '../data/db/measurementRepo';
 import {OutboxOp, OutboxRepo} from '../data/db/outboxRepo';
 import {SyncStateRepo} from '../data/db/syncStateRepo';
 import {SqlDb} from '../data/db/types';
-import {resolveVersionConflict} from '../domain/conflict';
+import {isNewer} from '../domain/conflict';
 import {Measurement} from '../domain/measurement';
 
 export type SyncPhase = 'idle' | 'syncing' | 'offline' | 'error';
@@ -20,37 +20,38 @@ export interface SyncDeps {
   db: SqlDb;
   api: ApiClient;
   outbox: OutboxRepo;
-  measurements: MeasurementRepo;
   syncState: SyncStateRepo;
-  clock: Clock;
-  random?: () => number;
+  clock: {now(): number};
   isOnline?: () => boolean;
-  timers?: {
-    set(fn: () => void, ms: number): unknown;
-    clear(handle: unknown): void;
-  };
+  /** Injectable so tests can pin the retry delay and fire timers by hand. */
+  random?: () => number;
+  timers?: {set(fn: () => void, ms: number): unknown; clear(handle: unknown): void};
   backoff?: {baseMs: number; capMs: number};
 }
 
 const CURSOR_KEY = 'pull_cursor';
 
 /**
- * Offline-first sync: push the outbox, then pull remote changes.
+ * Offline-first sync in two steps, repeated whenever something triggers it:
  *
- * Guarantees:
- *  - single-flight: one drain at a time; triggers arriving mid-flight coalesce into one re-run
- *  - at-least-once delivery + server idempotency (opId) == effectively once
- *  - crash safe: ops are durable; `sending` ops are reset to `pending` on start()
- *  - order-independent reads: remote data is applied only if strictly newer (version) and
- *    never over an entity with unsynced local edits, so late/duplicate/out-of-order
- *    responses can't regress state
+ *   1. PUSH  send each queued upload to the server, one at a time
+ *   2. PULL  ask the server for anything that changed since last time
+ *
+ * Why it is safe:
+ *  - Uploads stay in the SQLite outbox until the server confirms them, so a crash,
+ *    kill or lost connection just means "try again later".
+ *  - Every upload carries an opId, and the server ignores an opId it has seen.
+ *    Retrying (or a duplicate request) can never apply a change twice.
+ *  - Conflicts: the later `updatedAt` wins, and we never overwrite a record that has
+ *    an upload still waiting. Late, duplicate or out-of-order responses can't undo newer data.
+ *  - Only one sync runs at a time; triggers that arrive meanwhile just ask for one more round.
  */
 export class SyncEngine {
   private running: Promise<void> | null = null;
-  private rerun = false;
+  private again = false;
   private timer: unknown = null;
-  private pullGeneration = 0;
-  private listeners = new Set<(s: SyncStatus) => void>();
+  private failures = 0;
+  private listeners = new Set<() => void>();
   private status: SyncStatus = {phase: 'idle', pending: 0, failed: 0, lastSyncedAt: null, lastError: null};
 
   private readonly random: () => number;
@@ -66,34 +67,28 @@ export class SyncEngine {
     };
   }
 
-  getStatus(): SyncStatus {
-    return this.status;
-  }
+  // Arrow properties so they can be handed straight to React's useSyncExternalStore.
+  getStatus = (): SyncStatus => this.status;
 
-  subscribe(fn: (s: SyncStatus) => void): () => void {
+  subscribe = (fn: () => void): (() => void) => {
     this.listeners.add(fn);
-    return () => this.listeners.delete(fn);
-  }
+    return () => {
+      this.listeners.delete(fn);
+    };
+  };
 
-  /** Call once at app start: recovers ops interrupted by a kill, then syncs. */
-  async start(): Promise<void> {
-    await this.d.outbox.resetSending();
-    await this.refreshCounts();
-    await this.trigger();
-  }
-
-  /** Request a sync. Safe to call from anywhere, any number of times. */
+  /** Ask for a sync. Safe to call from anywhere, any number of times. */
   trigger(): Promise<void> {
     if (this.running) {
-      this.rerun = true;
+      this.again = true;
       return this.running;
     }
     this.running = (async () => {
       try {
         do {
-          this.rerun = false;
+          this.again = false;
           await this.cycle();
-        } while (this.rerun);
+        } while (this.again);
       } finally {
         this.running = null;
       }
@@ -101,174 +96,86 @@ export class SyncEngine {
     return this.running;
   }
 
-  /** User chose "retry" on failed ops. */
+  /** The user pressed "Retry" on uploads the server refused. */
   async retryFailed(): Promise<void> {
     await this.d.outbox.retryFailed();
     await this.trigger();
   }
 
   dispose(): void {
-    if (this.timer) {
-      this.timers.clear(this.timer);
-      this.timer = null;
-    }
+    this.clearTimer();
     this.listeners.clear();
   }
 
   // ---------------------------------------------------------------------------
 
-  private online(): boolean {
-    return this.d.isOnline ? this.d.isOnline() : true;
-  }
-
   private async cycle(): Promise<void> {
-    if (!this.online()) {
+    if (this.d.isOnline && !this.d.isOnline()) {
       await this.setStatus({phase: 'offline'});
       return;
     }
     await this.setStatus({phase: 'syncing', lastError: null});
 
-    let blockedBy: string | null = null;
-    try {
-      blockedBy = await this.pushPhase();
-      if (!blockedBy) {
-        blockedBy = await this.pullPhase();
-      }
-    } catch (e) {
-      blockedBy = e instanceof Error ? e.message : String(e);
+    const error = (await this.push()) ?? (await this.pull());
+    if (error) {
+      this.scheduleRetry();
+    } else {
+      this.failures = 0;
+      this.clearTimer();
     }
 
-    await this.scheduleRetry();
-    const counts = await this.d.outbox.counts();
-    if (blockedBy) {
-      await this.setStatus({phase: 'error', lastError: blockedBy});
+    const {failed} = await this.d.outbox.counts();
+    if (error) {
+      await this.setStatus({phase: 'error', lastError: error});
     } else {
       await this.setStatus({
-        phase: counts.failed > 0 ? 'error' : 'idle',
+        phase: failed > 0 ? 'error' : 'idle',
         lastSyncedAt: this.d.clock.now(),
-        lastError: counts.failed > 0 ? 'Some changes could not be synced' : null,
+        lastError: failed > 0 ? 'Some changes could not be synced' : null,
       });
     }
   }
 
-  /** Returns an error message if the queue should stop (retryable failure), else null. */
-  private async pushPhase(): Promise<string | null> {
+  /** Sends queued uploads. Returns an error message if it had to stop, else null. */
+  private async push(): Promise<string | null> {
     for (;;) {
-      const op = await this.d.outbox.nextDue(this.d.clock.now());
+      const op = await this.d.outbox.next();
       if (!op) {
         return null;
       }
-      const stop = await this.pushOne(op);
-      if (stop) {
-        return stop;
+      try {
+        const serverCopy = await this.d.api.push({opId: op.opId, record: JSON.parse(op.payload) as Measurement});
+        await this.confirm(op, serverCopy);
+      } catch (e) {
+        if (e instanceof ApiError && e.kind === 'rejected') {
+          await this.d.outbox.markFailed(op.opId, e.message); // retrying can't help; keep going with the rest
+          continue;
+        }
+        return errMsg(e); // network or server trouble: stop here and back off
       }
     }
   }
 
-  private async pushOne(op: OutboxOp): Promise<string | null> {
-    await this.d.outbox.markSending(op.opId);
-    try {
-      const server = await this.d.api.push({
-        opId: op.opId,
-        op: op.op,
-        record: JSON.parse(op.payload) as Measurement,
-        baseVersion: op.baseVersion,
-      });
-      await this.applyAck(op, server);
-      return null;
-    } catch (e) {
-      if (e instanceof ApiError) {
-        if (e.kind === 'conflict' && e.current) {
-          await this.handleConflict(op, e.current);
-          return null;
-        }
-        if (e.kind === 'rejected') {
-          await this.d.outbox.markFailed(op.opId, e.message);
-          return null;
-        }
-      }
-      // network / retryable / unknown: back off and stop draining (head-of-line is intentional;
-      // if the network is down every later op would fail too).
-      await this.d.outbox.markRetry(op.opId, this.nextAttemptAt(op.attempts), errMsg(e));
-      return errMsg(e);
-    }
-  }
-
-  private nextAttemptAt(attempts: number): number {
-    const {baseMs, capMs} = this.backoff;
-    const raw = Math.min(capMs, baseMs * 2 ** attempts);
-    const jittered = raw * (0.5 + this.random() * 0.5); // jitter avoids thundering herd
-    return this.d.clock.now() + Math.round(jittered);
-  }
-
-  /** Server accepted the op. Idempotent: a duplicate/late ack for a removed op is ignored. */
-  private async applyAck(op: OutboxOp, server: Measurement): Promise<void> {
+  /** The server accepted the upload: drop it from the queue and keep the server's copy. */
+  private async confirm(op: OutboxOp, serverCopy: Measurement): Promise<void> {
     await this.d.db.transaction(async tx => {
-      const still = await tx.all(`SELECT 1 FROM outbox WHERE op_id = ?`, [op.opId]);
-      if (still.length === 0) {
-        return; // stale response for an op that was already settled/cancelled
+      const stillQueued = await tx.all(`SELECT 1 FROM outbox WHERE op_id = ?`, [op.opId]);
+      if (stillQueued.length === 0) {
+        return; // the user edited the record meanwhile; the newer upload will handle it
       }
       await tx.run(`DELETE FROM outbox WHERE op_id = ?`, [op.opId]);
-      // Edits made while this op was in flight were based on the old version; rebase them.
-      await tx.run(`UPDATE outbox SET base_version = ? WHERE entity_id = ? AND state = 'pending'`, [
-        server.version,
-        op.entityId,
-      ]);
-      const remaining = await tx.all<{c: number}>(`SELECT COUNT(*) c FROM outbox WHERE entity_id = ?`, [op.entityId]);
-      if (Number(remaining[0].c) === 0) {
-        await tx.run(
-          `UPDATE measurements SET server_version = ?, version = ?, sync_status = 'synced' WHERE id = ?`,
-          [server.version, server.version, op.entityId],
-        );
-      } else {
-        await tx.run(`UPDATE measurements SET server_version = ? WHERE id = ?`, [server.version, op.entityId]);
-      }
+      await saveServerCopy(tx, serverCopy);
     });
   }
 
-  private async handleConflict(op: OutboxOp, server: Measurement): Promise<void> {
-    const local = await this.d.measurements.get(op.entityId);
-    if (!local) {
-      await this.d.outbox.markFailed(op.opId, 'Conflict on missing local record');
-      return;
-    }
-    const {winner, resolved} = resolveVersionConflict(local, server);
-    await this.d.db.transaction(async tx => {
-      if (winner === 'local') {
-        // Rebase our edit on the server's version and retry immediately.
-        await tx.run(`UPDATE measurements SET server_version = ?, version = ? WHERE id = ?`, [
-          server.version,
-          resolved.version,
-          op.entityId,
-        ]);
-        await tx.run(
-          `UPDATE outbox SET state = 'pending', base_version = ?, payload = ? WHERE op_id = ?`,
-          [server.version, JSON.stringify(toPayload({...local, version: resolved.version})), op.opId],
-        );
-        await tx.run(`UPDATE outbox SET base_version = ? WHERE entity_id = ? AND state = 'pending'`, [
-          server.version,
-          op.entityId,
-        ]);
-      } else {
-        // Server copy is newer: adopt it and drop our now-obsolete local ops.
-        await tx.run(`DELETE FROM outbox WHERE entity_id = ?`, [op.entityId]);
-        await overwrite(tx, server);
-      }
-    });
-  }
-
-  /** Returns an error message on a retryable failure, else null. */
-  private async pullPhase(): Promise<string | null> {
-    const since = Number((await this.d.syncState.get(CURSOR_KEY)) ?? 0);
-    const generation = ++this.pullGeneration;
+  /** Fetches changes made elsewhere. Returns an error message on failure, else null. */
+  private async pull(): Promise<string | null> {
     try {
+      const since = Number((await this.d.syncState.get(CURSOR_KEY)) ?? 0);
       const res = await this.d.api.pull(since);
-      if (generation !== this.pullGeneration) {
-        return null; // superseded by a newer pull
-      }
       await this.d.db.transaction(async tx => {
-        for (const rec of res.records) {
-          await applyRemote(tx, rec);
+        for (const remote of res.records) {
+          await this.applyRemote(tx, remote);
         }
         const current = Number((await this.d.syncState.get(CURSOR_KEY)) ?? 0);
         if (res.cursor > current) {
@@ -281,57 +188,43 @@ export class SyncEngine {
     }
   }
 
-  private async scheduleRetry(): Promise<void> {
+  /** Keep a remote record only if it is genuinely newer and we have no upload waiting for it. */
+  private async applyRemote(tx: SqlDb, remote: Measurement): Promise<void> {
+    const queued = await tx.all(`SELECT 1 FROM outbox WHERE entity_id = ?`, [remote.id]);
+    if (queued.length > 0) {
+      return; // our own edit is still on its way; the push step settles it
+    }
+    const local = await tx.all<{updated_at: number}>(`SELECT updated_at FROM measurements WHERE id = ?`, [remote.id]);
+    if (local[0] && !isNewer(remote, {updatedAt: Number(local[0].updated_at)})) {
+      return; // duplicate or stale (out-of-order) delivery
+    }
+    await saveServerCopy(tx, remote);
+  }
+
+  /** Wait 1s, 2s, 4s, ... (max 5 min) with some randomness so many phones don't retry in lockstep. */
+  private scheduleRetry(): void {
+    const {baseMs, capMs} = this.backoff;
+    const delay = Math.min(capMs, baseMs * 2 ** this.failures) * (0.5 + this.random() * 0.5);
+    this.failures++;
+    this.clearTimer();
+    this.timer = this.timers.set(() => {
+      this.timer = null;
+      void this.trigger();
+    }, Math.round(delay));
+  }
+
+  private clearTimer(): void {
     if (this.timer) {
       this.timers.clear(this.timer);
       this.timer = null;
     }
-    const at = await this.d.outbox.earliestRetryAt();
-    if (at !== null && at > this.d.clock.now()) {
-      this.timer = this.timers.set(() => {
-        this.timer = null;
-        void this.trigger();
-      }, at - this.d.clock.now());
-    }
-  }
-
-  private async refreshCounts(): Promise<void> {
-    const c = await this.d.outbox.counts();
-    await this.setStatus({pending: c.pending, failed: c.failed});
   }
 
   private async setStatus(patch: Partial<SyncStatus>): Promise<void> {
     const c = await this.d.outbox.counts();
     this.status = {...this.status, ...patch, pending: c.pending, failed: c.failed};
-    this.listeners.forEach(l => l(this.status));
+    this.listeners.forEach(l => l());
   }
 }
 
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
-
-async function overwrite(tx: SqlDb, rec: Measurement): Promise<void> {
-  await tx.run(
-    `INSERT INTO measurements (id, metric, value, measured_at, source, external_id, updated_at, version, deleted_at, sync_status, server_version)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'synced', ?)
-     ON CONFLICT(id) DO UPDATE SET metric = excluded.metric, value = excluded.value, measured_at = excluded.measured_at,
-       updated_at = excluded.updated_at, version = excluded.version, deleted_at = excluded.deleted_at,
-       sync_status = 'synced', server_version = excluded.server_version`,
-    [rec.id, rec.metric, rec.value, rec.measuredAt, rec.source, rec.externalId, rec.updatedAt, rec.version, rec.deletedAt, rec.version],
-  );
-}
-
-/**
- * Applies a pulled record only if it is strictly newer than what we know AND the entity has
- * no unsynced local edits (those win locally and reconcile through push/409).
- */
-async function applyRemote(tx: SqlDb, rec: Measurement): Promise<void> {
-  const pending = await tx.all(`SELECT 1 FROM outbox WHERE entity_id = ?`, [rec.id]);
-  if (pending.length > 0) {
-    return;
-  }
-  const local = await tx.all<{server_version: number}>(`SELECT server_version FROM measurements WHERE id = ?`, [rec.id]);
-  if (local[0] && Number(local[0].server_version) >= rec.version) {
-    return; // duplicate or stale (out-of-order) delivery
-  }
-  await overwrite(tx, rec);
-}

@@ -1,20 +1,15 @@
 import {Measurement} from '../../domain/measurement';
 
-export type OpKind = 'create' | 'update' | 'delete';
-
 export interface PushRequest {
-  /** Idempotency key: retrying the same opId must never apply twice. */
+  /** Idempotency key: sending the same opId twice must never apply twice. */
   opId: string;
-  op: OpKind;
+  /** Full snapshot of the record (a delete is a snapshot with `deletedAt` set). */
   record: Measurement;
-  /** Server version the client based this change on (optimistic concurrency). */
-  baseVersion: number;
 }
 
 export type ApiErrorKind =
-  | 'network' // no connectivity / timeout / lost response: retry
-  | 'retryable' // 429 / 5xx: retry with backoff
-  | 'conflict' // 409: version mismatch, carries server copy
+  | 'network' // no connectivity / timeout / lost response: retry later
+  | 'retryable' // 429 / 5xx: retry later with backoff
   | 'rejected'; // other 4xx: retrying cannot help
 
 export class ApiError extends Error {
@@ -22,7 +17,6 @@ export class ApiError extends Error {
     readonly kind: ApiErrorKind,
     message: string,
     readonly status?: number,
-    readonly current?: Measurement,
   ) {
     super(message);
     this.name = 'ApiError';
@@ -31,12 +25,13 @@ export class ApiError extends Error {
 
 export interface PullResult {
   records: Measurement[];
-  /** Opaque monotonically increasing cursor; pass back as `since`. */
+  /** Opaque, ever-increasing position; pass it back as `since` to get only newer changes. */
   cursor: number;
 }
 
-/** Everything the app needs from a backend. The mock implements this; so would REST. */
+/** Everything the app needs from a backend. The mock implements this; so would a REST client. */
 export interface ApiClient {
+  /** Returns the copy the server now holds (ours, or a newer one if the server already had it). */
   push(req: PushRequest): Promise<Measurement>;
   pull(since: number): Promise<PullResult>;
 }

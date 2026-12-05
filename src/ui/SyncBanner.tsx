@@ -1,13 +1,13 @@
 import React from 'react';
 import {Pressable, StyleSheet, Text, View} from 'react-native';
 import {useServices} from '../app/ServicesContext';
-import {useSyncStore} from '../state/syncStore';
+import {useSyncStatus} from '../state/useSyncStatus';
 import {colors, spacing} from './theme';
 
 /** Always-visible sync state: offline, syncing, pending count, failures with retry. */
 export function SyncBanner() {
   const {engine} = useServices();
-  const {phase, pending, failed, lastError} = useSyncStore();
+  const {phase, pending, failed, lastError} = useSyncStatus();
 
   let text: string | null = null;
   let color = colors.muted;

@@ -25,25 +25,25 @@ describe('offline queue', () => {
     expect((await h.repo.get(m.id))?.syncStatus).toBe('synced');
   });
 
-  it('coalesces create+edits into a single request with the final value', async () => {
+  it('keeps one upload per record, holding its latest value', async () => {
     const m = await h.repo.create({metric: 'weight', value: 72.8, measuredAt: T0});
     await h.repo.update(m.id, {value: 72.7});
     await h.repo.update(m.id, {value: 72.6});
-    expect((await h.outbox.forEntity(m.id))).toHaveLength(1);
+    expect((await h.outbox.counts()).pending).toBe(1);
     await h.engine.trigger();
     expect(h.api.requestLog).toHaveLength(1);
     expect(serverValue(m.id)).toBe(72.6);
   });
 
-  it('cancels a never-synced record entirely when deleted offline', async () => {
+  it('uploads a delete as a tombstone, even for a record that never synced', async () => {
     const m = await h.repo.create({metric: 'weight', value: 70, measuredAt: T0});
     await h.repo.remove(m.id);
-    expect(await h.repo.get(m.id)).toBeNull();
+    expect(await h.repo.listPage({metric: 'weight', limit: 10})).toHaveLength(0);
     await h.engine.trigger();
-    expect(h.api.requestLog).toHaveLength(0);
+    expect(h.api.serverRecords()[0].deletedAt).not.toBeNull();
   });
 
-  it('syncs a delete of an already-synced record as a tombstone', async () => {
+  it('syncs a delete of an already-synced record', async () => {
     const m = await h.repo.create({metric: 'weight', value: 70, measuredAt: T0});
     await h.engine.trigger();
     await h.repo.remove(m.id);
@@ -52,16 +52,23 @@ describe('offline queue', () => {
     expect(await h.repo.listPage({metric: 'weight', limit: 10})).toHaveLength(0);
   });
 
-  it('queues an edit made while the create is in flight and rebases it after the ack', async () => {
+  it('does not lose an edit made while the previous upload is in flight', async () => {
     const m = await h.repo.create({metric: 'weight', value: 70, measuredAt: T0});
-    const op = (await h.outbox.nextDue(T0))!;
-    await h.outbox.markSending(op.opId); // simulate request in flight
-    await h.repo.update(m.id, {value: 71}); // must NOT rewrite the in-flight op
-    expect(await h.outbox.forEntity(m.id)).toHaveLength(2);
-    await h.outbox.resetSending();
+    const realPush = h.api.push.bind(h.api);
+    let edited = false;
+    h.api.push = async req => {
+      const res = await realPush(req);
+      if (!edited) {
+        edited = true;
+        h.clock.t += 1000;
+        await h.repo.update(m.id, {value: 71}); // user edits before the first ack arrives
+      }
+      return res;
+    };
     await h.engine.trigger();
     expect(serverValue(m.id)).toBe(71);
-    expect(h.api.serverRecords()[0].version).toBe(2);
+    expect((await h.repo.get(m.id))?.value).toBe(71);
+    expect((await h.outbox.counts()).pending).toBe(0);
   });
 });
 
@@ -70,58 +77,47 @@ describe('retry & failure handling', () => {
     const m = await h.repo.create({metric: 'weight', value: 70, measuredAt: T0});
     h.api.injectFailures([new ApiError('retryable', 'down', 503)]);
     await h.engine.trigger();
-    let [op] = await h.outbox.forEntity(m.id);
-    expect(op).toMatchObject({state: 'pending', attempts: 1});
-    expect(op.nextAttemptAt).toBe(T0 + 1000); // base * 2^0, jitter pinned to max
+    expect(await h.outbox.forEntity(m.id)).toMatchObject({state: 'pending'}); // still queued
     expect(h.engine.getStatus().phase).toBe('error');
     expect(h.scheduled.at(-1)?.ms).toBe(1000); // retry timer armed
 
-    await h.engine.trigger(); // too early: nothing is due
-    expect(h.api.requestLog).toHaveLength(0);
-
-    h.clock.t += 1000;
-    h.scheduled.at(-1)!.fn();
+    h.scheduled.at(-1)!.fn(); // the timer fires
     await h.engine.trigger();
     expect(serverValue(m.id)).toBe(70);
-    [op] = await h.outbox.forEntity(m.id);
-    expect(op).toBeUndefined();
+    expect(await h.outbox.forEntity(m.id)).toBeNull();
   });
 
-  it('grows delay exponentially and caps it', async () => {
+  it('grows the delay exponentially and caps it', async () => {
     await h.repo.create({metric: 'weight', value: 70, measuredAt: T0});
     const delays: number[] = [];
     for (let i = 0; i < 8; i++) {
       h.api.injectFailures([new ApiError('retryable', 'down', 503)]);
       await h.engine.trigger();
       delays.push(h.scheduled.at(-1)!.ms);
-      h.clock.t += 10 * 60_000;
     }
     expect(delays).toEqual([1000, 2000, 4000, 8000, 16000, 32000, 60000, 60000]);
   });
 
   it('does not duplicate when the response is lost after the server applied it', async () => {
     const m = await h.repo.create({metric: 'weight', value: 70, measuredAt: T0});
-    h.api.config.lostResponseRate = 1;
-    h.api.config.offline = false;
-    // random() = 0.99 < 1 -> response lost every time
+    h.api.config.lostResponseRate = 1; // random() = 0.99 < 1: the response is lost every time
     await h.engine.trigger();
-    expect(h.api.serverRecords()).toHaveLength(1);
-    expect((await h.outbox.forEntity(m.id))[0].attempts).toBe(1);
+    expect(h.api.serverRecords()).toHaveLength(1); // the server DID apply it
+    expect(await h.outbox.forEntity(m.id)).not.toBeNull(); // but we never heard back, so it stays queued
 
     h.api.config.lostResponseRate = 0;
-    h.clock.t += 5000;
     await h.engine.trigger();
     expect(h.api.serverRecords()).toHaveLength(1);
-    expect(h.api.serverRecords()[0].version).toBe(1); // applied exactly once
-    expect(await h.outbox.forEntity(m.id)).toHaveLength(0);
+    expect(new Set(h.api.requestLog.map(r => r.opId)).size).toBe(1); // same opId sent again
+    expect(await h.outbox.forEntity(m.id)).toBeNull();
   });
 
   it('is idempotent when the server receives the same request twice', async () => {
-    const m = await h.repo.create({metric: 'weight', value: 70, measuredAt: T0});
-    await h.repo.update(m.id, {value: 71});
+    await h.repo.create({metric: 'weight', value: 70, measuredAt: T0});
     h.api.config.duplicateRequestRate = 1;
     await h.engine.trigger();
-    expect(h.api.serverRecords()[0].version).toBe(1);
+    expect(h.api.requestLog).toHaveLength(2);
+    expect(h.api.serverRecords()).toHaveLength(1);
   });
 
   it('marks 4xx rejections failed, keeps syncing others, and supports retry', async () => {
@@ -139,42 +135,36 @@ describe('retry & failure handling', () => {
 });
 
 describe('lifecycle', () => {
-  it('recovers ops left in `sending` by a killed app', async () => {
+  it('loses nothing when the app is killed: a new process uploads what is still queued', async () => {
     const m = await h.repo.create({metric: 'weight', value: 70, measuredAt: T0});
-    const op = (await h.outbox.nextDue(T0))!;
-    await h.outbox.markSending(op.opId); // app killed mid-request
-    expect(await h.outbox.nextDue(T0)).toBeNull(); // would be stuck forever without recovery
-
-    const fresh = h.makeEngine(); // new process
-    await fresh.start();
+    // (the app dies here, before any sync ran; only SQLite survives)
+    await h.makeEngine().trigger();
     expect(serverValue(m.id)).toBe(70);
   });
 
-  it('coalesces concurrent triggers (single-flight)', async () => {
+  it('runs one sync at a time even if triggered repeatedly', async () => {
     await h.repo.create({metric: 'weight', value: 70, measuredAt: T0});
     await Promise.all([h.engine.trigger(), h.engine.trigger(), h.engine.trigger()]);
     expect(h.api.requestLog).toHaveLength(1);
   });
 });
 
-describe('conflicts & ordering', () => {
-  it('server wins when its copy is newer (other device edited later)', async () => {
+describe('conflicts & ordering (last write wins)', () => {
+  it('server wins when its copy is newer (another device edited later)', async () => {
     const m = await h.repo.create({metric: 'weight', value: 70, measuredAt: T0});
     await h.engine.trigger();
     h.clock.t += 1000;
     await h.repo.update(m.id, {value: 71}); // local edit @ T0+1000
-    const server = h.api.serverRecords()[0];
-    h.api.seedRemote({...server, value: 69.5, updatedAt: T0 + 5000}); // other device, later
+    h.api.seedRemote({...h.api.serverRecords()[0], value: 69.5, updatedAt: T0 + 5000}); // other device, later
     await h.engine.trigger();
     expect((await h.repo.get(m.id))?.value).toBe(69.5);
-    expect(await h.outbox.forEntity(m.id)).toHaveLength(0);
+    expect(await h.outbox.forEntity(m.id)).toBeNull();
   });
 
-  it('local wins and is re-pushed when the local edit is newer', async () => {
+  it('local wins and is uploaded when the local edit is newer', async () => {
     const m = await h.repo.create({metric: 'weight', value: 70, measuredAt: T0});
     await h.engine.trigger();
-    const server = h.api.serverRecords()[0];
-    h.api.seedRemote({...server, value: 69.5, updatedAt: T0 + 100});
+    h.api.seedRemote({...h.api.serverRecords()[0], value: 69.5, updatedAt: T0 + 100});
     h.clock.t += 5000;
     await h.repo.update(m.id, {value: 71}); // newer than the remote edit
     await h.engine.trigger();
@@ -182,33 +172,29 @@ describe('conflicts & ordering', () => {
     expect((await h.repo.get(m.id))?.syncStatus).toBe('synced');
   });
 
-  it('pull never overwrites an entity with unsynced local edits', async () => {
+  it('pull never overwrites a record whose upload is still queued', async () => {
     const m = await h.repo.create({metric: 'weight', value: 70, measuredAt: T0});
     await h.engine.trigger();
-    await h.repo.update(m.id, {value: 71}); // pending
+    await h.repo.update(m.id, {value: 71});
     h.api.seedRemote({...h.api.serverRecords()[0], value: 60, updatedAt: T0 + 9});
-    h.online.value = false;
+    h.api.injectFailures([new ApiError('rejected', 'bad', 422)]); // our upload is refused, but the pull still runs
     await h.engine.trigger();
     expect((await h.repo.get(m.id))?.value).toBe(71);
   });
 
-  it('ignores stale or duplicate pulled versions', async () => {
+  it('ignores stale or duplicate pulled copies', async () => {
     const m = await h.repo.create({metric: 'weight', value: 70, measuredAt: T0});
     await h.engine.trigger();
-    const stale = {...h.api.serverRecords()[0], value: 1, version: 1};
-    await h.syncState.set('pull_cursor', '0');
-    // replay an old version of the record through a pull
-    const apiPull = h.api.pull.bind(h.api);
-    h.api.pull = async () => ({records: [stale], cursor: 99});
+    const stale = {...h.api.serverRecords()[0], value: 1, updatedAt: T0 - 1};
+    h.api.pull = async () => ({records: [stale], cursor: 99}); // an old copy arrives late
     await h.engine.trigger();
-    h.api.pull = apiPull;
     expect((await h.repo.get(m.id))?.value).toBe(70);
   });
 
   it('pulls records created on another device', async () => {
     h.api.seedRemote({
       id: 'remote-1', metric: 'weight', value: 80, measuredAt: T0, source: 'manual',
-      externalId: null, updatedAt: T0, version: 1, deletedAt: null,
+      externalId: null, updatedAt: T0, deletedAt: null,
     });
     await h.engine.trigger();
     expect((await h.repo.get('remote-1'))?.value).toBe(80);
@@ -227,7 +213,7 @@ describe('conflicts & ordering', () => {
     const rows = await h.repo.inRange('weight', T0 - 1000, T0 + 3_600_000);
     expect(pickDisplayed(rows)?.value).toBe(72.6);
     expect(serverValue(user.id)).toBe(72.6);
-    expect(h.api.requestLog).toHaveLength(1); // device sample never synced; edits coalesced
+    expect(h.api.requestLog).toHaveLength(1); // the device sample is never uploaded; the two edits became one upload
   });
 });
 

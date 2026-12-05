@@ -1,3 +1,4 @@
+import {isNewer} from '../../domain/conflict';
 import {Measurement} from '../../domain/measurement';
 import {ApiClient, ApiError, PullResult, PushRequest} from './types';
 
@@ -65,28 +66,30 @@ export function createMockApi(deps: MockApiDeps = {}): MockApi {
     }
   }
 
+  /** Latency first, then whichever failure is configured. Shared by push and pull. */
+  async function failBeforeProcessing() {
+    await delay();
+    if (config.offline) {
+      throw new ApiError('network', 'Network request failed');
+    }
+    const forced = injected.shift();
+    if (forced) {
+      throw forced;
+    }
+    if (random() < config.failureRate) {
+      throw new ApiError('retryable', 'Service unavailable', 503);
+    }
+  }
+
   function applyPush(req: PushRequest): Measurement {
     const cached = idempotency.get(req.opId);
     if (cached) {
       return cached; // duplicate delivery: same answer, no second effect
     }
     const existing = records.get(req.record.id);
-    let result: Measurement;
-    if (req.op === 'create') {
-      result = existing ?? store({...req.record, version: 1});
-    } else {
-      if (!existing) {
-        if (req.op === 'delete') {
-          result = store({...req.record, version: 1});
-        } else {
-          throw new ApiError('rejected', 'Not found', 404);
-        }
-      } else if (existing.version !== req.baseVersion) {
-        throw new ApiError('conflict', 'Version conflict', 409, existing);
-      } else {
-        result = store({...req.record, version: existing.version + 1});
-      }
-    }
+    // Last write wins: an older edit never overwrites a newer one. Either way the caller
+    // gets back the copy the server now holds.
+    const result = existing && isNewer(existing, req.record) ? existing : store(req.record);
     idempotency.set(req.opId, result);
     return result;
   }
@@ -98,22 +101,12 @@ export function createMockApi(deps: MockApiDeps = {}): MockApi {
       injected = [...injected, ...errors];
     },
     seedRemote(record) {
-      return store({...record, version: (records.get(record.id)?.version ?? 0) + 1});
+      return store(record);
     },
     serverRecords: () => [...records.values()],
 
     async push(req) {
-      await delay();
-      if (config.offline) {
-        throw new ApiError('network', 'Network request failed');
-      }
-      const forced = injected.shift();
-      if (forced) {
-        throw forced;
-      }
-      if (random() < config.failureRate) {
-        throw new ApiError('retryable', 'Service unavailable', 503);
-      }
+      await failBeforeProcessing();
       requestLog.push(req);
       let result = applyPush(req);
       if (random() < config.duplicateRequestRate) {
@@ -127,17 +120,7 @@ export function createMockApi(deps: MockApiDeps = {}): MockApi {
     },
 
     async pull(since): Promise<PullResult> {
-      await delay();
-      if (config.offline) {
-        throw new ApiError('network', 'Network request failed');
-      }
-      const forced = injected.shift();
-      if (forced) {
-        throw forced;
-      }
-      if (random() < config.failureRate) {
-        throw new ApiError('retryable', 'Service unavailable', 503);
-      }
+      await failBeforeProcessing();
       const changed = [...records.values()]
         .filter(r => (seqOf.get(r.id) ?? 0) > since)
         .sort((a, b) => seqOf.get(a.id)! - seqOf.get(b.id)!);

@@ -38,7 +38,7 @@ export async function createHarness(apiConfig: Partial<MockApiConfig> = {}): Pro
   const scheduled: Array<{ms: number; fn: () => void}> = [];
   const makeEngine = () =>
     new SyncEngine({
-      db, api, outbox, measurements: repo, syncState, clock,
+      db, api, outbox, syncState, clock,
       random: () => 1,
       isOnline: () => online.value,
       timers: {set: (fn, ms) => { const h = {ms, fn}; scheduled.push(h); return h; }, clear: () => {}},

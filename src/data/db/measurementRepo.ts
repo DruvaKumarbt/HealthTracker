@@ -1,6 +1,6 @@
 import {Measurement, MetricType, Source} from '../../domain/measurement';
 import {NormalizedSample} from '../../domain/normalize';
-import {enqueueOp} from './outboxRepo';
+import {enqueue} from './outboxRepo';
 import {SqlDb} from './types';
 
 export interface Clock {
@@ -8,11 +8,11 @@ export interface Clock {
 }
 export type IdGen = () => string;
 
-export type SyncStatus = 'pending' | 'synced' | 'local';
+/** pending = waiting to upload · synced = server has it · local = device sample, never uploaded */
+export type RecordSyncState = 'pending' | 'synced' | 'local';
 
 export interface StoredMeasurement extends Measurement {
-  syncStatus: SyncStatus;
-  serverVersion: number;
+  syncStatus: RecordSyncState;
 }
 
 interface Row {
@@ -23,10 +23,8 @@ interface Row {
   source: Source;
   external_id: string | null;
   updated_at: number;
-  version: number;
   deleted_at: number | null;
-  sync_status: SyncStatus;
-  server_version: number;
+  sync_status: RecordSyncState;
 }
 
 const map = (r: Row): StoredMeasurement => ({
@@ -37,21 +35,26 @@ const map = (r: Row): StoredMeasurement => ({
   source: r.source,
   externalId: r.external_id,
   updatedAt: r.updated_at,
-  version: r.version,
   deletedAt: r.deleted_at,
   syncStatus: r.sync_status,
-  serverVersion: r.server_version,
 });
+
+const toRecord = ({syncStatus: _ignored, ...record}: StoredMeasurement): Measurement => record;
 
 export interface Cursor {
   measuredAt: number;
   id: string;
 }
 
-/** Wire/payload shape for a synced (manual) record. */
-export function toPayload(m: Measurement) {
-  const {id, metric, value, measuredAt, source, externalId, updatedAt, version, deletedAt} = m;
-  return {id, metric, value, measuredAt, source, externalId, updatedAt, version, deletedAt};
+/** Stores the server's copy of a record locally and marks it synced (insert or replace). */
+export async function saveServerCopy(tx: SqlDb, rec: Measurement): Promise<void> {
+  await tx.run(
+    `INSERT INTO measurements (id, metric, value, measured_at, source, external_id, updated_at, deleted_at, sync_status)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'synced')
+     ON CONFLICT(id) DO UPDATE SET metric = excluded.metric, value = excluded.value, measured_at = excluded.measured_at,
+       updated_at = excluded.updated_at, deleted_at = excluded.deleted_at, sync_status = 'synced'`,
+    [rec.id, rec.metric, rec.value, rec.measuredAt, rec.source, rec.externalId, rec.updatedAt, rec.deletedAt],
+  );
 }
 
 export class MeasurementRepo {
@@ -61,9 +64,8 @@ export class MeasurementRepo {
     private readonly newId: IdGen,
   ) {}
 
-  /** Local write + outbox entry in ONE transaction: no row without its op, no op without its row. */
+  /** Every manual write saves the row AND queues its upload in ONE transaction. */
   async create(input: {metric: MetricType; value: number; measuredAt: number}): Promise<StoredMeasurement> {
-    const now = this.clock.now();
     const m: Measurement = {
       id: this.newId(),
       metric: input.metric,
@@ -71,83 +73,59 @@ export class MeasurementRepo {
       measuredAt: input.measuredAt,
       source: 'manual',
       externalId: null,
-      updatedAt: now,
-      version: 1,
+      updatedAt: this.clock.now(),
       deletedAt: null,
     };
-    await this.db.transaction(async tx => {
-      await tx.run(
-        `INSERT INTO measurements (id, metric, value, measured_at, source, external_id, updated_at, version, deleted_at, sync_status, server_version)
-         VALUES (?, ?, ?, ?, 'manual', NULL, ?, 1, NULL, 'pending', 0)`,
-        [m.id, m.metric, m.value, m.measuredAt, m.updatedAt],
-      );
-      await enqueueOp(tx, {opId: this.newId(), entityId: m.id, op: 'create', payload: toPayload(m), baseVersion: 0});
-    });
+    await this.save(m);
     return (await this.get(m.id))!;
   }
 
   async update(id: string, patch: {value?: number; measuredAt?: number}): Promise<StoredMeasurement> {
-    await this.db.transaction(async tx => {
-      const cur = await this.getIn(tx, id);
-      if (!cur || cur.deletedAt !== null) {
-        throw new Error(`Measurement ${id} not found`);
-      }
-      if (cur.source !== 'manual') {
-        throw new Error('Only manual measurements can be edited');
-      }
-      const next: Measurement = {
-        ...cur,
-        value: patch.value ?? cur.value,
-        measuredAt: patch.measuredAt ?? cur.measuredAt,
-        updatedAt: this.clock.now(),
-        version: cur.version + 1,
-      };
-      await tx.run(
-        `UPDATE measurements SET value = ?, measured_at = ?, updated_at = ?, version = ?, sync_status = 'pending' WHERE id = ?`,
-        [next.value, next.measuredAt, next.updatedAt, next.version, id],
-      );
-      await enqueueOp(tx, {opId: this.newId(), entityId: id, op: 'update', payload: toPayload(next), baseVersion: cur.serverVersion});
+    const cur = await this.get(id);
+    if (!cur || cur.deletedAt !== null) {
+      throw new Error(`Measurement ${id} not found`);
+    }
+    if (cur.source !== 'manual') {
+      throw new Error('Only manual measurements can be edited');
+    }
+    await this.save({
+      ...toRecord(cur),
+      value: patch.value ?? cur.value,
+      measuredAt: patch.measuredAt ?? cur.measuredAt,
+      updatedAt: this.clock.now(),
     });
     return (await this.get(id))!;
   }
 
+  /** Deleting marks the row deleted (a "tombstone") so the delete can be uploaded too. */
   async remove(id: string): Promise<void> {
+    const cur = await this.get(id);
+    if (!cur || cur.deletedAt !== null) {
+      return;
+    }
+    const now = this.clock.now();
+    await this.save({...toRecord(cur), deletedAt: now, updatedAt: now});
+  }
+
+  private async save(m: Measurement): Promise<void> {
     await this.db.transaction(async tx => {
-      const cur = await this.getIn(tx, id);
-      if (!cur || cur.deletedAt !== null) {
-        return;
-      }
-      // Never reached the server (create still pending, nothing in flight): cancel entirely.
-      const ops = await tx.all<{op: string; state: string}>(
-        `SELECT op, state FROM outbox WHERE entity_id = ? ORDER BY seq`,
-        [id],
-      );
-      const neverSynced = ops.length > 0 && ops[0].op === 'create' && ops.every(o => o.state === 'pending');
-      if (neverSynced) {
-        await tx.run(`DELETE FROM outbox WHERE entity_id = ?`, [id]);
-        await tx.run(`DELETE FROM measurements WHERE id = ?`, [id]);
-        return;
-      }
-      const now = this.clock.now();
-      const next: Measurement = {...cur, deletedAt: now, updatedAt: now, version: cur.version + 1};
       await tx.run(
-        `UPDATE measurements SET deleted_at = ?, updated_at = ?, version = ?, sync_status = 'pending' WHERE id = ?`,
-        [now, now, next.version, id],
+        `INSERT INTO measurements (id, metric, value, measured_at, source, external_id, updated_at, deleted_at, sync_status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+         ON CONFLICT(id) DO UPDATE SET value = excluded.value, measured_at = excluded.measured_at,
+           updated_at = excluded.updated_at, deleted_at = excluded.deleted_at, sync_status = 'pending'`,
+        [m.id, m.metric, m.value, m.measuredAt, m.source, m.externalId, m.updatedAt, m.deletedAt],
       );
-      await enqueueOp(tx, {opId: this.newId(), entityId: id, op: 'delete', payload: toPayload(next), baseVersion: cur.serverVersion});
+      await enqueue(tx, {entityId: m.id, opId: this.newId(), record: m});
     });
   }
 
   async get(id: string): Promise<StoredMeasurement | null> {
-    return this.getIn(this.db, id);
-  }
-
-  private async getIn(db: SqlDb, id: string): Promise<StoredMeasurement | null> {
-    const r = await db.all<Row>(`SELECT * FROM measurements WHERE id = ?`, [id]);
+    const r = await this.db.all<Row>(`SELECT * FROM measurements WHERE id = ?`, [id]);
     return r[0] ? map(r[0]) : null;
   }
 
-  /** Keyset pagination (stable under inserts; O(log n) per page unlike OFFSET). */
+  /** Keyset pagination: stable while new rows arrive and fast on years of data (unlike OFFSET). */
   async listPage(args: {metric: MetricType; limit: number; after?: Cursor}): Promise<StoredMeasurement[]> {
     const {metric, limit, after} = args;
     const rows = after
@@ -176,30 +154,22 @@ export class MeasurementRepo {
     return rows.map(map);
   }
 
-  async latest(metric: MetricType): Promise<StoredMeasurement | null> {
-    const rows = await this.listPage({metric, limit: 1});
-    return rows[0] ?? null;
-  }
-
   /**
-   * Imports device samples. Device data is re-derivable from the provider on each
-   * device, so it stays local (no outbox). UNIQUE(source, external_id) makes this idempotent.
+   * Imports device samples. They stay on this phone (no outbox): each device can read its own
+   * provider again at any time. The unique (source, external_id) index makes re-imports safe.
    */
   async upsertDeviceSamples(samples: readonly NormalizedSample[]): Promise<number> {
     let inserted = 0;
     await this.db.transaction(async tx => {
       const now = this.clock.now();
       for (const s of samples) {
-        const exists = await tx.all(
-          `SELECT 1 FROM measurements WHERE source = 'device' AND external_id = ?`,
-          [s.externalId],
-        );
+        const exists = await tx.all(`SELECT 1 FROM measurements WHERE source = 'device' AND external_id = ?`, [s.externalId]);
         if (exists.length > 0) {
           continue;
         }
         await tx.run(
-          `INSERT INTO measurements (id, metric, value, measured_at, source, external_id, updated_at, version, deleted_at, sync_status, server_version)
-           VALUES (?, ?, ?, ?, 'device', ?, ?, 1, NULL, 'local', 0)`,
+          `INSERT INTO measurements (id, metric, value, measured_at, source, external_id, updated_at, deleted_at, sync_status)
+           VALUES (?, ?, ?, ?, 'device', ?, ?, NULL, 'local')`,
           [this.newId(), s.metric, s.value, s.measuredAt, s.externalId, now],
         );
         inserted++;

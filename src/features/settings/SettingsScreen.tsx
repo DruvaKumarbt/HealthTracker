@@ -5,7 +5,7 @@ import {useServices} from '../../app/ServicesContext';
 import {importHealthData} from '../../integrations/health/importHealthData';
 import {MockDialect, MockHealthProvider} from '../../integrations/health/mockProvider';
 import {useHealthImport} from '../../state/queries';
-import {useSyncStore} from '../../state/syncStore';
+import {useSyncStatus} from '../../state/useSyncStatus';
 import {colors, spacing} from '../../ui/theme';
 
 /**
@@ -15,7 +15,7 @@ import {colors, spacing} from '../../ui/theme';
 export function SettingsScreen() {
   const {api, engine, provider, flags, repo} = useServices();
   const qc = useQueryClient();
-  const sync = useSyncStore();
+  const sync = useSyncStatus();
   const importer = useHealthImport();
   const [, rerender] = useReducer((n: number) => n + 1, 0);
   const [msg, setMsg] = useState<string | null>(null);

@@ -5,13 +5,21 @@ A React Native (0.88, React 19) app for tracking health and fitness progress, bu
 - Architecture diagram: [docs/architecture.md](docs/architecture.md) (Mermaid; overview also below)
 - AI usage: [docs/ai-log.md](docs/ai-log.md) and the section near the end of this file
 
+## How it works in one minute
+
+1. **The phone is the source of truth.** Everything the user sees is read from SQLite on the device, so the app behaves the same online and offline.
+2. **Every edit is saved twice in one step:** the record itself and a "please upload this" note in an *outbox* table. Both happen in one database transaction, so one can never exist without the other.
+3. **A sync engine empties the outbox** whenever something wakes it (a save, the app coming to the foreground, the network coming back, a retry timer). It uploads each record with a unique id (`opId`), so the server can ignore repeats. If the network fails it waits (1s, 2s, 4s... with some randomness) and tries again. If the server refuses a record, the record is marked failed and the user sees a Retry button.
+4. **If two copies of a record disagree, the later `updatedAt` wins.** A manual entry always beats a device reading for display.
+5. **Health data comes in through one interface** (`HealthDataProvider`). Each vendor names and measures things differently, so a normalizer converts everything to one shape before the rest of the app sees it.
+
 ## Status at a glance
 
 | Level | What |
 |---|---|
-| **Implemented** | Dashboard (weight, steps, sleep, water) with 7d / 30d / 3m ranges and charts; goal progress (weight, steps); manual weight add / edit / delete / history (paginated); SQLite persistence; transactional outbox; sync engine (retry with backoff + jitter, idempotency keys, crash recovery, single-flight, conflict resolution, stale-response guards); mock API with fault injection; pluggable health provider with three vendor dialects and normalization; foreground/background/connectivity handling; loading / error / empty / partial / offline / provider-unavailable states; dev panel to trigger every failure mode; 52 automated tests |
+| **Implemented** | Dashboard (weight, steps, sleep, water) with 7d / 30d / 3m ranges and charts; goal progress (weight, steps); manual weight add / edit / delete / history (paginated); SQLite persistence; transactional outbox (one queued upload per record); sync engine (retry with backoff + jitter, idempotency keys, survives app kill, one sync at a time, last-write-wins conflicts); mock API with fault injection; pluggable health provider with three vendor dialects and normalization; foreground/background/connectivity handling; loading / error / empty / partial / offline / provider-unavailable states; dev panel to trigger every failure mode; 51 automated tests |
 | **Partially implemented** | Goals (two hard-coded goals, no editing UI); chart downsampling (daily, weekly for 3m, no zoom/pan); history pagination (list only; dashboard loads the whole chart window); background behavior (flush on background is best effort, no OS background task) |
-| **Designed, not implemented** | Real HealthKit / Health Connect adapters; login and multi-device sync; BGTaskScheduler / WorkManager; SQL rollup tables for multi-year charts; server-assigned/hybrid logical clocks; encryption at rest; syncing device samples across devices |
+| **Designed, not implemented** | Real HealthKit / Health Connect adapters; login and multi-device sync; BGTaskScheduler / WorkManager; SQL rollup tables for multi-year charts; server-assigned versions / hybrid logical clocks (I removed version numbers on purpose, see Trade-offs); encryption at rest; syncing device samples across devices |
 | **Next** | See [What I would improve](#what-i-would-improve-with-more-time) |
 
 ## Setup
@@ -26,7 +34,7 @@ npm run ios                     # or open ios/HealthTracker.xcodeproj in Xcode
 ```
 
 ```bash
-npm test          # 52 tests, runs in Node (no simulator needed)
+npm test          # 51 tests, runs in Node (no simulator needed)
 npx tsc --noEmit  # typecheck
 npm run lint      # 0 errors; some style warnings (no-void, inline styles)
 ```
@@ -39,7 +47,7 @@ Notes:
 ## Architecture overview
 
 ```
- UI (features/, ui/)  ──►  state hooks (TanStack Query + zustand)
+ UI (features/, ui/)  ──►  state hooks (TanStack Query)
                                     │
               ┌─────────────────────┼──────────────────────┐
               ▼                     ▼                      ▼
@@ -58,7 +66,7 @@ Notes:
 | Data | `src/data/db`, `src/data/api` | SQLite schema + migrations, repositories, outbox; `ApiClient` interface and the mock server. |
 | Sync | `src/sync` | `SyncEngine` and lifecycle binding. |
 | Integration | `src/integrations/health` | `HealthDataProvider` interface, mock vendors, importer. The rest of the app never sees vendor field names. |
-| State | `src/state` | TanStack Query hooks (reads) and one small zustand store (sync status). |
+| State | `src/state` | TanStack Query hooks for reads; `useSyncStatus` reads sync status straight from the engine. |
 | UI | `src/features`, `src/ui` | Screens and shared components. |
 | Composition | `src/app/services.ts` | The only place concrete implementations are chosen. Swapping the mock API or provider is a one-line change there. |
 
@@ -67,8 +75,8 @@ Notes:
 | Decision | Why | Trade-off |
 |---|---|---|
 | **SQLite (op-sqlite)** over MMKV/AsyncStorage | Indexed range queries, keyset pagination and transactions; scales to years of data without loading blobs into JS. A transaction gives "row + outbox op" atomicity. | Native module (needs the SPM scaffold step); more code than a key-value store. |
-| **Outbox pattern** | A mutation is durable the moment it is committed locally; the network is an optimization, not a dependency. | Extra table and coalescing logic. |
-| **TanStack Query for reads, zustand for sync status** | The "server" for the UI is local SQLite; Query gives caching, invalidation and loading/error states for free. The only truly global UI state is sync status. | Query is used with `staleTime: Infinity` and manual invalidation, which is unusual and must be understood. |
+| **Outbox pattern** (one row per record) | A mutation is durable the moment it is committed locally; the network is an optimization, not a dependency. One row per record means a newer edit just replaces the older snapshot, so there is no ordering or merging logic. | Intermediate edits are not uploaded one by one; only the latest snapshot is. Fine for last-write-wins. |
+| **TanStack Query for reads** | The "server" for the UI is local SQLite; Query gives caching, invalidation and loading/error states for free. Sync status needs no library: React's `useSyncExternalStore` subscribes to the engine. | Query is used with `staleTime: Infinity` and manual invalidation, which is unusual and must be understood. |
 | **Interfaces at the boundaries** (`ApiClient`, `HealthDataProvider`, `SqlDb`) | The mock and real implementations are interchangeable; tests run the production SQL in memory (better-sqlite3). | Slight indirection. |
 | **Hand-rolled SVG chart** | Input is already bucketed to ≤ ~90 points, so a simple `Polyline`/`Rect` chart is enough and avoids a heavy dependency. | No axes labels, tooltips, pan/zoom. |
 | **No React Navigation** | `react-native-screens` failed to compile under RN 0.88's SPM setup, and a 3-tab app doesn't need a navigation library for this assignment. | No deep links, back stack or transitions. Revisit when the library supports SPM. |
@@ -79,18 +87,18 @@ Notes:
 - **Source of truth:** SQLite. UI never holds a copy of domain data in a store.
 - **Reads:** `useDashboard(range)` / `useMeasurementPages(metric)` query SQLite. Aggregation happens in the query function.
 - **Writes:** mutations call the repository (local commit first), invalidate `['m']` queries, then ask the sync engine to run.
-- **Sync status:** the engine pushes `SyncStatus` into a zustand store; the banner and dev panel subscribe. Query invalidation happens when a sync cycle ends, so the screens reflect pulled changes.
+- **Sync status:** the engine owns it; the banner and dev panel read it with `useSyncStatus()` (`useSyncExternalStore`). Query invalidation happens when a sync round ends, so the screens reflect pulled changes.
 
 ## Local persistence approach
 
 Tables (`src/data/db/migrations.ts`, versioned via `PRAGMA user_version`):
 
-- `measurements(id, metric, value, measured_at, source, external_id, updated_at, version, deleted_at, sync_status, server_version)`
+- `measurements(id, metric, value, measured_at, source, external_id, updated_at, deleted_at, sync_status)`
   - Soft delete (tombstone) so deletions can sync.
   - Index `(metric, measured_at DESC)` for charts and lists.
   - `UNIQUE(source, external_id)` for device samples, so re-importing is idempotent at the storage level.
-- `outbox(seq, op_id UNIQUE, entity_id, op, payload, base_version, attempts, next_attempt_at, state, last_error)`
-- `sync_state(key, value)` holds the pull cursor.
+- `outbox(entity_id PRIMARY KEY, op_id, payload, state, last_error)`: one row per record that still has to be uploaded, holding its latest snapshot. `state` is `pending` or `failed`.
+- `sync_state(key, value)` holds the pull cursor ("give me what changed since here").
 
 Values are stored in canonical units (kg, count, min, ml, kcal); conversion happens in the normalizer and at display time.
 
@@ -108,17 +116,16 @@ Provider (vendor dialect) → HealthDataProvider.fetchSamples → normalizeSampl
 
 ## Offline / synchronization strategy
 
-1. **Local write** (`MeasurementRepo`): one transaction writes the row and appends an outbox op with `base_version` (the server version the edit was based on).
-2. **Coalescing:** an edit to an entity whose latest op is still `pending` rewrites that op (create+edit → one create; update+delete → one delete). Deleting a never-synced record cancels everything and sends nothing. An op already `sending` is never rewritten, so an in-flight request stays identical for idempotency; later edits queue behind it and are rebased on the ack.
-3. **Drain** (`SyncEngine`): the head op per entity is pushed; entities with a `failed` op are blocked so later edits can't leapfrog a rejected one.
-4. **Errors:**
-   - network / 429 / 5xx → `attempts++`, exponential backoff `min(cap, base·2ⁿ)` with jitter, and a timer re-arms; the drain stops (head-of-line is intentional).
-   - 409 → conflict resolution (below).
-   - other 4xx → op marked `failed`; the banner shows the count with **Retry**.
-5. **Pull** after push, using an opaque monotonically increasing cursor.
-6. **Triggers:** app foreground/background, connectivity regained, after each local write, retry timer, manual.
+1. **Local write** (`MeasurementRepo`): one transaction saves the row and writes (or replaces) that record's outbox row with a fresh `opId`. The row shows a "Pending sync" tag.
+2. **Push** (`SyncEngine`): send each outbox row to the server. On success the row leaves the outbox and the local record is replaced by the copy the server returned (normally identical).
+3. **Errors:**
+   - network / 429 / 5xx → stop, wait `min(cap, base·2ⁿ)` with jitter, then try again from a timer. The row stays queued, so nothing is lost.
+   - other 4xx → that row is marked `failed`, the rest continue, and the banner shows the count with **Retry**.
+4. **Pull** after push, using an ever-increasing cursor, so only changes made elsewhere come down.
+5. **Triggers:** a local save, app foreground, connectivity regained, the retry timer, or the manual button. Only one sync runs at a time; a trigger that arrives meanwhile just asks for one more round.
+6. **Edit during an upload:** if the user edits a record while its upload is in flight, the edit replaces the outbox row (new `opId`). When the old upload is confirmed the engine notices its row is gone and leaves the local record alone; the new upload goes out next, so the edit is never lost.
 
-The mock API simulates latency, 503s, a **lost response** (server applied it, client never heard back), **duplicate requests**, offline, and injectable errors. The server dedupes by `opId`.
+The mock API simulates latency, 503s, a **lost response** (server applied it, client never heard back), **duplicate requests**, offline, and injectable errors. The server remembers every `opId` it has applied and returns the same answer for a repeat.
 
 ## Conflict-resolution approach
 
@@ -127,32 +134,32 @@ Rules (`src/domain/conflict.ts`, all unit tested):
 | Situation | Outcome |
 |---|---|
 | Same day/metric, manual vs device | **Manual wins**; if the manual entry is deleted, the device value shows. |
-| Same source, concurrent edits | Newest `updatedAt` wins; ties break on `version`, then `id`, so the result does not depend on arrival order. |
-| Server returns 409 (version mismatch) | Newer `updatedAt` wins; an exact tie goes to the **local** edit. If local wins it is rebased on the server version and re-pushed; if the server wins, the local ops for that entity are dropped. |
-| Pulled record vs local | Applied only if `version` is strictly newer **and** the entity has no unsynced local edits. Stale/duplicate/out-of-order pulls are ignored. |
-| Duplicate request / response | Server returns the cached result for a repeated `opId`; client ignores an ack for an op that is already gone. |
+| Same record on phone and server | **Last write wins:** the copy with the later `updatedAt` survives. An equal timestamp is not "newer", so nothing is overwritten needlessly. |
+| Server already has a newer copy when we upload | The server keeps its copy and returns it; we adopt it. |
+| Pulled record vs local | Applied only if it is strictly newer **and** that record has no upload waiting in the outbox. Stale, duplicate or out-of-order pulls are ignored. |
+| Duplicate request / response | The server returns the saved result for a repeated `opId`; the client ignores a confirmation for an upload that is already gone. |
 
 Worked example from the assignment (covered by an end-to-end test):
 
 ```
 10:01 user records 72.8 (manual, offline)     → row A, outbox: create
 10:02 device reports 72.5                     → separate row B (device, local only)
-10:03 user edits A to 72.6                    → coalesced into the pending create
-10:04 sync                                    → server receives one create with 72.6
+10:03 user edits A to 72.6                    → replaces the queued snapshot of A
+10:04 sync                                    → server receives one upload of A with 72.6
 Displayed: A (manual beats device) = 72.6 kg
 ```
 
-**Known weakness, and what I would do in production:** last-writer-wins uses *client* clocks, so a device with a skewed clock can win incorrectly. Production should use server-assigned versions plus a hybrid logical clock, or field-level merges where users edit different fields. For a single health value with one editor per day, LWW is acceptable.
+**Known weakness, and what I would do in production:** last-write-wins uses *client* clocks, so a device with a skewed clock can win incorrectly, and there is no way to detect that two edits were made without seeing each other. Production should use server-assigned version numbers (so the server can answer "your edit was based on an old copy") plus a hybrid logical clock, or field-level merges where users edit different fields. I first built version numbers and 409 conflict handling, then removed them because for a single health value with one editor per day, LWW is enough and far easier to reason about.
 
 ## Application lifecycle
 
 | Scenario | Behavior |
 |---|---|
-| Background during sync | A flush is attempted on `background` but nothing relies on it finishing; the op stays `sending` or `pending` in SQLite and is retried (idempotent). *Implemented.* |
-| Terminated with pending op | Ops are durable. On next start `resetSending()` moves interrupted ops to `pending` and sync runs. *Implemented and tested; also checked by hand on the simulator.* |
+| Background during sync | A flush is attempted on `background` but nothing relies on it finishing; the upload stays in the SQLite outbox until the server confirms it, and is retried (idempotent). *Implemented.* |
+| Terminated with pending op | The outbox is durable and the app triggers a sync at startup, so whatever was still queued goes out; the server ignores it if it had already applied it. *Implemented and tested; also checked by hand on the simulator.* |
 | Connectivity lost mid-request | Treated as retryable; backoff timer. When connectivity returns, sync runs immediately instead of waiting. *Implemented.* |
 | Reopened after hours | Foreground triggers push + incremental pull from the cursor; UI shows cached local data first. *Implemented.* |
-| Login from another device | *Designed, not implemented:* server cursor pull, tombstones, version conflicts as above; device samples are re-read per device. |
+| Login from another device | *Designed, not implemented:* server cursor pull, tombstones, last-write-wins as above (plus server versions in production); device samples are re-read per device. |
 | OS background execution | *Designed, not implemented:* BGTaskScheduler / WorkManager periodic drain. |
 
 ## Performance considerations
@@ -180,10 +187,10 @@ Handled by one `StateView` primitive plus the sync banner:
 
 ## Testing strategy
 
-52 tests, all running in Node with the production SQL executed against in-memory SQLite:
+51 tests, all running in Node with the production SQL executed against in-memory SQLite:
 
-- **Domain (15):** normalization across dialects and units, bad samples, deterministic external ids, conflict rules, order independence, aggregation and bucketing, goal progress.
-- **Sync (20):** offline queue, coalescing, cancel-before-sync, tombstones, in-flight edit rebasing, backoff growth and cap (fake clock), lost response, duplicate requests, 4xx failure and retry, crash recovery, single-flight, both conflict winners, pull vs pending edits, stale pulls, remote creates, the 10:01–10:04 scenario, keyset pagination, idempotent device import.
+- **Domain (14):** normalization across dialects and units, bad samples, deterministic external ids, which-row-is-shown rules, order independence, last-write-wins, aggregation and bucketing, goal progress.
+- **Sync (20):** offline queue, one upload per record, tombstones, an edit made during an upload, backoff growth and cap (fake timers), lost response, duplicate requests, 4xx failure and retry, restart after a kill, one sync at a time, both conflict winners, pull vs a queued edit, stale pulls, remote creates, the 10:01–10:04 scenario, keyset pagination, idempotent device import.
 - **Health + lifecycle (6):** dialects normalize to the same values, permission/unavailable handling, idempotent re-import, partial and failed imports, device data never enters the outbox, foreground / reconnect triggers.
 - **UI (11):** weight input validation, form behavior, `StateView`.
 
@@ -193,7 +200,8 @@ Not covered by automated tests: screens wired to the real services, the op-sqlit
 
 - Correctness and testability of the data layer over UI polish and navigation features.
 - Local-only device data (simple, no cross-device dedupe) over a complete multi-device story.
-- LWW with client timestamps (simple, explainable) over HLC/server clocks.
+- LWW with client timestamps and no version numbers (simple, explainable) over server versions/HLC, which would detect concurrent edits instead of silently picking one.
+- One outbox row per record (latest snapshot) over a full log of operations: simpler, but the server never sees intermediate edits.
 - UTC days for bucketing (deterministic, testable) over local-time days; a user near midnight in a non-UTC zone may see a measurement on an adjacent day.
 - Hand-rolled chart and no navigation library over richer UX, to stay within the time box and avoid SPM-incompatible dependencies.
 
@@ -220,14 +228,15 @@ Not covered by automated tests: screens wired to the real services, the op-sqlit
 
 - A single signed-in user; no authentication in scope.
 - Weight is the manually entered metric; steps/sleep/water come from the provider.
-- A backend exists that supports idempotency keys, optimistic versions and a change cursor (the mock implements exactly that).
+- A backend exists that supports idempotency keys, keeps the copy with the latest `updatedAt`, and offers a change cursor (the mock implements exactly that).
 
 ## AI usage
 
 Built with Claude Code (Claude Sonnet 5.5). Full detail in [docs/ai-log.md](docs/ai-log.md). Summary:
 
 - **Used for:** planning, almost all source and test code, build/tooling debugging, and drafting this documentation, under the author's direction (the author approved the plan and chose op-sqlite and iOS-only verification).
-- **Significant AI-originated design choices:** outbox with in-transaction writes and coalescing, idempotency + crash recovery, conflict policy, device-data-stays-local, hand-rolled chart, dropping React Navigation.
+- **Significant AI-originated design choices:** outbox with in-transaction writes, idempotency keys, conflict policy, device-data-stays-local, hand-rolled chart, dropping React Navigation.
 - **AI mistakes found and corrected during the session:** used CocoaPods on an SPM project (reverted), picked a dependency that didn't build (dropped), left placeholder code in two drafts (removed on review), shipped a banner bug that only running the app revealed (fixed).
-- **Validation performed:** 52 passing tests, clean typecheck, and a manual simulator run of import, offline add, validation and kill/relaunch.
+- **Simplification pass:** after a first, more elaborate version (version numbers, 409 conflict handling, op-merging rules, an in-flight state, zustand), the author asked for something easier to explain. The sync design was cut down to the model above; see the log for what was removed.
+- **Validation performed:** 51 passing tests, clean typecheck, and manual simulator runs of import, offline add, edit, delete, validation and kill/relaunch.
 - **Author's own review, changes and rejections:** to be completed by the author in `docs/ai-log.md` before submission. This README does not claim any review that has not happened.

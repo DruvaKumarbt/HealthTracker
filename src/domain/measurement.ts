@@ -35,10 +35,8 @@ export interface Measurement {
   source: Source;
   /** Provider-assigned sample id; used to dedupe re-imports. Null for manual. */
   externalId: string | null;
-  /** Last local/server modification time (epoch ms); drives last-writer-wins. */
+  /** Last modification time (epoch ms). Drives last-write-wins: the later edit wins. */
   updatedAt: number;
-  /** Incremented on every edit; used for optimistic concurrency. */
-  version: number;
   /** Tombstone: deletes must sync, so rows are soft-deleted. */
   deletedAt: number | null;
 }

@@ -4,11 +4,7 @@ import {
   dayStart,
   goalProgress,
 } from '../../src/domain/aggregate';
-import {
-  dedupeByExternalId,
-  pickDisplayed,
-  resolveVersionConflict,
-} from '../../src/domain/conflict';
+import {isNewer, pickDisplayed} from '../../src/domain/conflict';
 import {Measurement} from '../../src/domain/measurement';
 import {normalizeSample, normalizeSamples} from '../../src/domain/normalize';
 
@@ -23,7 +19,6 @@ const m = (over: Partial<Measurement>): Measurement => ({
   source: 'manual',
   externalId: null,
   updatedAt: T0,
-  version: 1,
   deletedAt: null,
   ...over,
 });
@@ -71,7 +66,7 @@ describe('conflict resolution', () => {
   it('10:01-10:04 scenario: manual edit beats a later device reading', () => {
     const manual = m({id: 'manual', value: 72.8, updatedAt: T0 + 60_000});
     const device = m({id: 'dev', value: 72.5, source: 'device', externalId: 'A:1', updatedAt: T0 + 120_000});
-    const edited = {...manual, value: 72.6, updatedAt: T0 + 180_000, version: 2};
+    const edited = {...manual, value: 72.6, updatedAt: T0 + 180_000};
     expect(pickDisplayed([manual, device, edited])?.value).toBe(72.6);
   });
 
@@ -93,26 +88,10 @@ describe('conflict resolution', () => {
     expect(pickDisplayed([manual, device])?.value).toBe(72.5);
   });
 
-  it('LWW on version conflict; ties favour the local edit', () => {
-    const server = m({value: 70, updatedAt: 100, version: 3});
-    const newerLocal = m({value: 71, updatedAt: 200, version: 2});
-    const olderLocal = m({value: 71, updatedAt: 50, version: 2});
-    const tie = m({value: 71, updatedAt: 100, version: 2});
-    const r1 = resolveVersionConflict(newerLocal, server);
-    expect(r1.winner).toBe('local');
-    expect(r1.resolved.version).toBe(4);
-    expect(resolveVersionConflict(olderLocal, server).winner).toBe('server');
-    expect(resolveVersionConflict(tie, server).winner).toBe('local');
-  });
-
-  it('dedupes device samples by externalId but keeps manual rows', () => {
-    const out = dedupeByExternalId([
-      {externalId: 'A:1', source: 'device'},
-      {externalId: 'A:1', source: 'device'},
-      {externalId: null, source: 'manual'},
-      {externalId: null, source: 'manual'},
-    ]);
-    expect(out).toHaveLength(3);
+  it('last write wins between two copies of one record; a tie is not newer', () => {
+    expect(isNewer(m({updatedAt: 200}), m({updatedAt: 100}))).toBe(true);
+    expect(isNewer(m({updatedAt: 50}), m({updatedAt: 100}))).toBe(false);
+    expect(isNewer(m({updatedAt: 100}), m({updatedAt: 100}))).toBe(false);
   });
 });
 
