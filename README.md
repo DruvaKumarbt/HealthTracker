@@ -1,0 +1,233 @@
+# Health Progress Tracker
+
+A React Native (0.88, React 19) app for tracking health and fitness progress, built for the Tech Lead assignment. The focus is engineering decisions: an offline-first data layer, a provider-agnostic health integration, and conflict-safe synchronization against a mock backend.
+
+- Architecture diagram: [docs/architecture.md](docs/architecture.md) (Mermaid; overview also below)
+- AI usage: [docs/ai-log.md](docs/ai-log.md) and the section near the end of this file
+
+## Status at a glance
+
+| Level | What |
+|---|---|
+| **Implemented** | Dashboard (weight, steps, sleep, water) with 7d / 30d / 3m ranges and charts; goal progress (weight, steps); manual weight add / edit / delete / history (paginated); SQLite persistence; transactional outbox; sync engine (retry with backoff + jitter, idempotency keys, crash recovery, single-flight, conflict resolution, stale-response guards); mock API with fault injection; pluggable health provider with three vendor dialects and normalization; foreground/background/connectivity handling; loading / error / empty / partial / offline / provider-unavailable states; dev panel to trigger every failure mode; 52 automated tests |
+| **Partially implemented** | Goals (two hard-coded goals, no editing UI); chart downsampling (daily, weekly for 3m, no zoom/pan); history pagination (list only; dashboard loads the whole chart window); background behavior (flush on background is best effort, no OS background task) |
+| **Designed, not implemented** | Real HealthKit / Health Connect adapters; login and multi-device sync; BGTaskScheduler / WorkManager; SQL rollup tables for multi-year charts; server-assigned/hybrid logical clocks; encryption at rest; syncing device samples across devices |
+| **Next** | See [What I would improve](#what-i-would-improve-with-more-time) |
+
+## Setup
+
+Requirements: Node ≥ 22.11, Xcode with an iOS simulator. The iOS project uses **React Native 0.88's Swift Package Manager integration, not CocoaPods**. Do not run `pod install`.
+
+```bash
+npm install
+npx react-native spm scaffold   # generates Package.swift for libs without SPM support (NetInfo)
+npx react-native spm update     # refreshes autolinking / codegen
+npm run ios                     # or open ios/HealthTracker.xcodeproj in Xcode
+```
+
+```bash
+npm test          # 52 tests, runs in Node (no simulator needed)
+npx tsc --noEmit  # typecheck
+npm run lint      # 0 errors; some style warnings (no-void, inline styles)
+```
+
+Notes:
+- Scaffolded manifests live in `node_modules`; persist them with `npx patch-package @react-native-community/netinfo` (not done yet) or re-run `spm scaffold` after a fresh install.
+- Only iOS (iPhone 17 simulator) was run. Android code paths exist (op-sqlite and NetInfo are cross-platform) but were not built or tested.
+- First run: Dashboard → **Connect health data** (or Dev panel → *Connect & import*). Use the **Dev panel** tab to simulate offline, 503s, lost responses, duplicate requests, slow responses, provider failure, invalid samples, and to load ~3 years of demo data.
+
+## Architecture overview
+
+```
+ UI (features/, ui/)  ──►  state hooks (TanStack Query + zustand)
+                                    │
+              ┌─────────────────────┼──────────────────────┐
+              ▼                     ▼                      ▼
+     MeasurementRepo ◄──────── SyncEngine ───────►  ApiClient (mock)
+     OutboxRepo (SQLite)     (lifecycle.ts: AppState + NetInfo)
+              ▲
+              │ canonical samples
+        importHealthData ── normalize ◄── HealthDataProvider (mock A/B/C → HealthKit/Health Connect)
+
+ domain/ (pure TS): measurement types, normalize, conflict rules, aggregate + goals
+```
+
+| Layer | Path | Responsibility |
+|---|---|---|
+| Domain | `src/domain` | Types, unit/dialect normalization, conflict rules, daily/weekly aggregation, goal math. No RN or storage imports, so it is fast to test. |
+| Data | `src/data/db`, `src/data/api` | SQLite schema + migrations, repositories, outbox; `ApiClient` interface and the mock server. |
+| Sync | `src/sync` | `SyncEngine` and lifecycle binding. |
+| Integration | `src/integrations/health` | `HealthDataProvider` interface, mock vendors, importer. The rest of the app never sees vendor field names. |
+| State | `src/state` | TanStack Query hooks (reads) and one small zustand store (sync status). |
+| UI | `src/features`, `src/ui` | Screens and shared components. |
+| Composition | `src/app/services.ts` | The only place concrete implementations are chosen. Swapping the mock API or provider is a one-line change there. |
+
+## Key technical decisions
+
+| Decision | Why | Trade-off |
+|---|---|---|
+| **SQLite (op-sqlite)** over MMKV/AsyncStorage | Indexed range queries, keyset pagination and transactions; scales to years of data without loading blobs into JS. A transaction gives "row + outbox op" atomicity. | Native module (needs the SPM scaffold step); more code than a key-value store. |
+| **Outbox pattern** | A mutation is durable the moment it is committed locally; the network is an optimization, not a dependency. | Extra table and coalescing logic. |
+| **TanStack Query for reads, zustand for sync status** | The "server" for the UI is local SQLite; Query gives caching, invalidation and loading/error states for free. The only truly global UI state is sync status. | Query is used with `staleTime: Infinity` and manual invalidation, which is unusual and must be understood. |
+| **Interfaces at the boundaries** (`ApiClient`, `HealthDataProvider`, `SqlDb`) | The mock and real implementations are interchangeable; tests run the production SQL in memory (better-sqlite3). | Slight indirection. |
+| **Hand-rolled SVG chart** | Input is already bucketed to ≤ ~90 points, so a simple `Polyline`/`Rect` chart is enough and avoids a heavy dependency. | No axes labels, tooltips, pan/zoom. |
+| **No React Navigation** | `react-native-screens` failed to compile under RN 0.88's SPM setup, and a 3-tab app doesn't need a navigation library for this assignment. | No deep links, back stack or transitions. Revisit when the library supports SPM. |
+| **Client-generated UUIDs (v7-shaped)** | Offline creates need a stable identity before the server sees them; time-ordered ids are index-friendly. | Not a real crypto UUID; collision resistance relies on `Math.random`. |
+
+## State-management approach
+
+- **Source of truth:** SQLite. UI never holds a copy of domain data in a store.
+- **Reads:** `useDashboard(range)` / `useMeasurementPages(metric)` query SQLite. Aggregation happens in the query function.
+- **Writes:** mutations call the repository (local commit first), invalidate `['m']` queries, then ask the sync engine to run.
+- **Sync status:** the engine pushes `SyncStatus` into a zustand store; the banner and dev panel subscribe. Query invalidation happens when a sync cycle ends, so the screens reflect pulled changes.
+
+## Local persistence approach
+
+Tables (`src/data/db/migrations.ts`, versioned via `PRAGMA user_version`):
+
+- `measurements(id, metric, value, measured_at, source, external_id, updated_at, version, deleted_at, sync_status, server_version)`
+  - Soft delete (tombstone) so deletions can sync.
+  - Index `(metric, measured_at DESC)` for charts and lists.
+  - `UNIQUE(source, external_id)` for device samples, so re-importing is idempotent at the storage level.
+- `outbox(seq, op_id UNIQUE, entity_id, op, payload, base_version, attempts, next_attempt_at, state, last_error)`
+- `sync_state(key, value)` holds the pull cursor.
+
+Values are stored in canonical units (kg, count, min, ml, kcal); conversion happens in the normalizer and at display time.
+
+## Health / device integration approach
+
+```
+Provider (vendor dialect) → HealthDataProvider.fetchSamples → normalizeSamples → canonical samples → repo.upsertDeviceSamples
+```
+
+- `HealthDataProvider` exposes `availability()`, `requestPermission()`, `fetchSamples(range)`. A HealthKit or Health Connect adapter would implement the same interface.
+- The mock emits three dialects: A `weight_kg` (kg), B `weight` (**lb**, sleep in hours, water in litres), C `body_weight` (kg, `sleep_minutes`, `dietary_water`).
+- `normalize.ts` maps aliases to metrics, converts units, validates plausible ranges, and derives a deterministic `externalId` when the provider gives none. Invalid samples are **reported, not thrown** (`partial` result).
+- Outcomes are explicit: `ok`, `partial`, `failed`, `unavailable` (not installed / permission denied), each surfaced in the UI.
+- **Device data is not synced to the backend.** Each device can re-read its own provider, and syncing it would require cross-device dedupe. This is a deliberate scope decision.
+
+## Offline / synchronization strategy
+
+1. **Local write** (`MeasurementRepo`): one transaction writes the row and appends an outbox op with `base_version` (the server version the edit was based on).
+2. **Coalescing:** an edit to an entity whose latest op is still `pending` rewrites that op (create+edit → one create; update+delete → one delete). Deleting a never-synced record cancels everything and sends nothing. An op already `sending` is never rewritten, so an in-flight request stays identical for idempotency; later edits queue behind it and are rebased on the ack.
+3. **Drain** (`SyncEngine`): the head op per entity is pushed; entities with a `failed` op are blocked so later edits can't leapfrog a rejected one.
+4. **Errors:**
+   - network / 429 / 5xx → `attempts++`, exponential backoff `min(cap, base·2ⁿ)` with jitter, and a timer re-arms; the drain stops (head-of-line is intentional).
+   - 409 → conflict resolution (below).
+   - other 4xx → op marked `failed`; the banner shows the count with **Retry**.
+5. **Pull** after push, using an opaque monotonically increasing cursor.
+6. **Triggers:** app foreground/background, connectivity regained, after each local write, retry timer, manual.
+
+The mock API simulates latency, 503s, a **lost response** (server applied it, client never heard back), **duplicate requests**, offline, and injectable errors. The server dedupes by `opId`.
+
+## Conflict-resolution approach
+
+Rules (`src/domain/conflict.ts`, all unit tested):
+
+| Situation | Outcome |
+|---|---|
+| Same day/metric, manual vs device | **Manual wins**; if the manual entry is deleted, the device value shows. |
+| Same source, concurrent edits | Newest `updatedAt` wins; ties break on `version`, then `id`, so the result does not depend on arrival order. |
+| Server returns 409 (version mismatch) | Newer `updatedAt` wins; an exact tie goes to the **local** edit. If local wins it is rebased on the server version and re-pushed; if the server wins, the local ops for that entity are dropped. |
+| Pulled record vs local | Applied only if `version` is strictly newer **and** the entity has no unsynced local edits. Stale/duplicate/out-of-order pulls are ignored. |
+| Duplicate request / response | Server returns the cached result for a repeated `opId`; client ignores an ack for an op that is already gone. |
+
+Worked example from the assignment (covered by an end-to-end test):
+
+```
+10:01 user records 72.8 (manual, offline)     → row A, outbox: create
+10:02 device reports 72.5                     → separate row B (device, local only)
+10:03 user edits A to 72.6                    → coalesced into the pending create
+10:04 sync                                    → server receives one create with 72.6
+Displayed: A (manual beats device) = 72.6 kg
+```
+
+**Known weakness, and what I would do in production:** last-writer-wins uses *client* clocks, so a device with a skewed clock can win incorrectly. Production should use server-assigned versions plus a hybrid logical clock, or field-level merges where users edit different fields. For a single health value with one editor per day, LWW is acceptable.
+
+## Application lifecycle
+
+| Scenario | Behavior |
+|---|---|
+| Background during sync | A flush is attempted on `background` but nothing relies on it finishing; the op stays `sending` or `pending` in SQLite and is retried (idempotent). *Implemented.* |
+| Terminated with pending op | Ops are durable. On next start `resetSending()` moves interrupted ops to `pending` and sync runs. *Implemented and tested; also checked by hand on the simulator.* |
+| Connectivity lost mid-request | Treated as retryable; backoff timer. When connectivity returns, sync runs immediately instead of waiting. *Implemented.* |
+| Reopened after hours | Foreground triggers push + incremental pull from the cursor; UI shows cached local data first. *Implemented.* |
+| Login from another device | *Designed, not implemented:* server cursor pull, tombstones, version conflicts as above; device samples are re-read per device. |
+| OS background execution | *Designed, not implemented:* BGTaskScheduler / WorkManager periodic drain. |
+
+## Performance considerations
+
+- **Charts:** aggregation is in the query layer; the chart receives at most ~90 points (daily for 7d/30d, weekly means for 3m) and is `memo`-ized.
+- **Lists:** keyset pagination (30 rows/page, no `OFFSET`), `FlatList` with fixed `getItemLayout`, memoized rows, stable keys, `windowSize`/`initialNumToRender` tuned, `removeClippedSubviews`.
+- **JS thread:** op-sqlite runs through JSI off the JS thread. Remaining JS work per dashboard load is bounded by the chart window (≤ 90 days × metrics).
+- **Re-renders:** screens don't hold data in global state; `MetricCard` and rows are memoized; query keys are scoped (`['m','dashboard',range]`).
+- **At years of data (design):** add daily rollup tables maintained in the write/import transaction so 3m/1y charts read pre-aggregated rows; consider `GROUP BY` day in SQL; archive/prune tombstones; chunk imports.
+- **Not measured:** I did not benchmark the 3-year demo data load, list scroll smoothness, or memory. Claims above are design intent, not measurements. The importer does one existence query per sample inside a transaction, which I expect to be slow for very large imports and would batch.
+
+## Loading, error and empty states
+
+Handled by one `StateView` primitive plus the sync banner:
+
+| State | Where |
+|---|---|
+| Initial loading | Startup, dashboard, weight list |
+| API failure / sync failure | Sync banner (retry), dev panel status |
+| No health data | Dashboard empty state with a connect action |
+| No history in range | Chart card empty state |
+| Partial data | Per-card "No data"; import reports skipped invalid samples |
+| Provider unavailable | Dashboard notice (not installed / permission denied), manual entry still works |
+| Offline | Banner shows how many changes are saved only on this device |
+
+## Testing strategy
+
+52 tests, all running in Node with the production SQL executed against in-memory SQLite:
+
+- **Domain (15):** normalization across dialects and units, bad samples, deterministic external ids, conflict rules, order independence, aggregation and bucketing, goal progress.
+- **Sync (20):** offline queue, coalescing, cancel-before-sync, tombstones, in-flight edit rebasing, backoff growth and cap (fake clock), lost response, duplicate requests, 4xx failure and retry, crash recovery, single-flight, both conflict winners, pull vs pending edits, stale pulls, remote creates, the 10:01–10:04 scenario, keyset pagination, idempotent device import.
+- **Health + lifecycle (6):** dialects normalize to the same values, permission/unavailable handling, idempotent re-import, partial and failed imports, device data never enters the outbox, foreground / reconnect triggers.
+- **UI (11):** weight input validation, form behavior, `StateView`.
+
+Not covered by automated tests: screens wired to the real services, the op-sqlite adapter, native NetInfo/AppState, chart rendering.
+
+## Trade-offs
+
+- Correctness and testability of the data layer over UI polish and navigation features.
+- Local-only device data (simple, no cross-device dedupe) over a complete multi-device story.
+- LWW with client timestamps (simple, explainable) over HLC/server clocks.
+- UTC days for bucketing (deterministic, testable) over local-time days; a user near midnight in a non-UTC zone may see a measurement on an adjacent day.
+- Hand-rolled chart and no navigation library over richer UX, to stay within the time box and avoid SPM-incompatible dependencies.
+
+## Known limitations
+
+- Mock server state is in memory: it resets on every app launch, so sync after a restart re-creates records on an empty server. The mock health provider's permission is also in memory (the dashboard shows "unavailable" after relaunch even though imported data persists).
+- iOS simulator only; Android and real devices untested.
+- Goals are hard-coded (weight 70 kg, steps 10,000/day); weight "latest" means the latest day in the selected window.
+- Pull is not paginated; the date field is text (`YYYY-MM-DD`), not a picker.
+- `better-sqlite3` is a dev dependency used only by tests.
+- Several flows were not exercised by hand (see Status); `npm run lint` reports warnings (style rules such as `no-void`).
+- The NetInfo SPM manifest is generated into `node_modules` and is not yet persisted with `patch-package`.
+
+## What I would improve with more time
+
+1. Persist the manifest patch; verify on Android; run a real HealthKit adapter behind the existing interface.
+2. Measure: seed 3+ years, profile import, dashboard query and list scrolling; add rollup tables and batch the importer.
+3. Server-assigned versions / HLC; pagination for pull; proper auth and multi-device flow.
+4. OS background sync (BGTaskScheduler / WorkManager) and notifications for failed syncs.
+5. Navigation library once SPM-compatible; chart interaction (tooltips, zoom); goal editing; accessibility pass.
+6. Integration tests for screens with the real services, and an end-to-end test (Detox/Maestro) for the offline flow.
+
+## Assumptions
+
+- A single signed-in user; no authentication in scope.
+- Weight is the manually entered metric; steps/sleep/water come from the provider.
+- A backend exists that supports idempotency keys, optimistic versions and a change cursor (the mock implements exactly that).
+
+## AI usage
+
+Built with Claude Code (Claude Sonnet 5.5). Full detail in [docs/ai-log.md](docs/ai-log.md). Summary:
+
+- **Used for:** planning, almost all source and test code, build/tooling debugging, and drafting this documentation, under the author's direction (the author approved the plan and chose op-sqlite and iOS-only verification).
+- **Significant AI-originated design choices:** outbox with in-transaction writes and coalescing, idempotency + crash recovery, conflict policy, device-data-stays-local, hand-rolled chart, dropping React Navigation.
+- **AI mistakes found and corrected during the session:** used CocoaPods on an SPM project (reverted), picked a dependency that didn't build (dropped), left placeholder code in two drafts (removed on review), shipped a banner bug that only running the app revealed (fixed).
+- **Validation performed:** 52 passing tests, clean typecheck, and a manual simulator run of import, offline add, validation and kill/relaunch.
+- **Author's own review, changes and rejections:** to be completed by the author in `docs/ai-log.md` before submission. This README does not claim any review that has not happened.
