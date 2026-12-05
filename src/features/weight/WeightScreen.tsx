@@ -1,5 +1,6 @@
 import React, {memo, useCallback, useMemo, useState} from 'react';
 import {FlatList, Pressable, StyleSheet, Text, View} from 'react-native';
+import {overriddenDeviceIds} from '../../domain/aggregate';
 import type {StoredMeasurement} from '../../data/db/measurementRepo';
 import {useMeasurementMutations, useMeasurementPages} from '../../state/queries';
 import {StateView} from '../../ui/StateView';
@@ -9,13 +10,16 @@ import {WeightForm} from './WeightForm';
 
 const ROW_H = 64;
 
-const Row = memo(function Row({item, onPress}: {item: StoredMeasurement; onPress: (m: StoredMeasurement) => void}) {
+const Row = memo(function Row({item, overridden, onPress}: {item: StoredMeasurement; overridden: boolean; onPress: (m: StoredMeasurement) => void}) {
   const editable = item.source === 'manual';
   return (
-    <Pressable disabled={!editable} onPress={() => onPress(item)} style={styles.row} testID={`row-${item.id}`}>
+    <Pressable disabled={!editable} onPress={() => onPress(item)} style={[styles.row, overridden && styles.dim]} testID={`row-${item.id}`}>
       <View>
         <Text style={styles.value}>{item.value.toFixed(1)} kg</Text>
-        <Text style={styles.date}>{formatDate(item.measuredAt)} · {item.source === 'manual' ? 'Entered by you' : 'From health data'}</Text>
+        <Text style={styles.date}>
+          {formatDate(item.measuredAt)} · {item.source === 'manual' ? 'Entered by you' : 'From health data'}
+          {overridden ? ' · Overridden by your entry' : ''}
+        </Text>
       </View>
       {item.syncStatus === 'pending' ? <Text style={styles.pending}>Pending sync</Text> : null}
     </Pressable>
@@ -28,6 +32,7 @@ export function WeightScreen() {
   const [editing, setEditing] = useState<StoredMeasurement | 'new' | null>(null);
 
   const items = useMemo(() => q.data?.pages.flat() ?? [], [q.data]);
+  const overridden = useMemo(() => overriddenDeviceIds(items), [items]);
   const onRow = useCallback((m: StoredMeasurement) => setEditing(m), []);
   const close = () => setEditing(null);
 
@@ -48,7 +53,8 @@ export function WeightScreen() {
         <FlatList
           data={items}
           keyExtractor={m => m.id}
-          renderItem={({item}) => <Row item={item} onPress={onRow} />}
+          renderItem={({item}) => <Row item={item} overridden={overridden.has(item.id)} onPress={onRow} />}
+          extraData={overridden}
           getItemLayout={(_, i) => ({length: ROW_H, offset: ROW_H * i, index: i})}
           initialNumToRender={15}
           windowSize={7}
@@ -88,6 +94,7 @@ const styles = StyleSheet.create({
   add: {backgroundColor: colors.primary, paddingHorizontal: spacing.lg, paddingVertical: spacing.sm, borderRadius: 8},
   addText: {color: '#fff', fontWeight: '700'},
   row: {height: ROW_H, flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: spacing.lg, backgroundColor: colors.card, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.border},
+  dim: {opacity: 0.5},
   value: {fontSize: 17, fontWeight: '600', color: colors.text},
   date: {fontSize: 12, color: colors.muted, marginTop: 2},
   pending: {fontSize: 12, color: colors.warn, fontWeight: '600'},

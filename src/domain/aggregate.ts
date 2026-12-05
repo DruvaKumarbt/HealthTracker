@@ -126,3 +126,23 @@ export function goalProgress(args: {
   const clamped = Math.min(1, Math.max(0, fraction));
   return {fraction: clamped, achieved: clamped >= 1};
 }
+
+/**
+ * Ids of device rows that lose to a manual entry on the same UTC day. The history list
+ * still shows them (nothing is hidden) but marks them, matching what the dashboard uses.
+ */
+export function overriddenDeviceIds(rows: readonly Measurement[]): Set<string> {
+  const manualDays = new Set<number>();
+  for (const r of rows) {
+    if (r.source === 'manual' && r.deletedAt === null) {
+      manualDays.add(dayStart(r.measuredAt));
+    }
+  }
+  const out = new Set<string>();
+  for (const r of rows) {
+    if (r.source === 'device' && r.deletedAt === null && manualDays.has(dayStart(r.measuredAt))) {
+      out.add(r.id);
+    }
+  }
+  return out;
+}

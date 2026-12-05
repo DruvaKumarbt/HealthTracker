@@ -3,6 +3,7 @@ import {
   dailyValues,
   dayStart,
   goalProgress,
+  overriddenDeviceIds,
 } from '../../src/domain/aggregate';
 import {isNewer, pickDisplayed} from '../../src/domain/conflict';
 import {Measurement} from '../../src/domain/measurement';
@@ -92,6 +93,20 @@ describe('conflict resolution', () => {
     expect(isNewer(m({updatedAt: 200}), m({updatedAt: 100}))).toBe(true);
     expect(isNewer(m({updatedAt: 50}), m({updatedAt: 100}))).toBe(false);
     expect(isNewer(m({updatedAt: 100}), m({updatedAt: 100}))).toBe(false);
+  });
+});
+
+describe('history list marking', () => {
+  const dev = (id: string, ts: number) => m({id, source: 'device', externalId: id, measuredAt: ts});
+
+  it('marks a device row that has a manual entry on the same day', () => {
+    const rows = [m({id: 'man', measuredAt: T0 + 3_600_000}), dev('d1', T0), dev('d2', T0 - DAY)];
+    expect([...overriddenDeviceIds(rows)]).toEqual(['d1']);
+  });
+
+  it('does not count a deleted manual entry', () => {
+    const rows = [m({id: 'man', deletedAt: T0}), dev('d1', T0)];
+    expect(overriddenDeviceIds(rows).size).toBe(0);
   });
 });
 
