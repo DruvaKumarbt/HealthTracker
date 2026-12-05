@@ -46,8 +46,8 @@ export function SettingsScreen() {
 
       <Section title="Simulated network (mock API)">
         <Toggle label="Device offline" value={flags.simulatedOffline} onChange={set<boolean>(v => { flags.simulatedOffline = v; void engine.trigger(); /* refreshes status banner either way */ })} />
-        <Toggle label="30% server errors (503)" value={api.config.failureRate > 0} onChange={set<boolean>(v => { api.config.failureRate = v ? 0.3 : 0; })} />
-        <Toggle label="Lose 30% of responses" value={api.config.lostResponseRate > 0} onChange={set<boolean>(v => { api.config.lostResponseRate = v ? 0.3 : 0; })} />
+        {/* Every request fails while this is on (so the effect is always visible); turning it off syncs straight away. */}
+        <Toggle label="Server errors (503)" value={api.config.failureRate > 0} onChange={set<boolean>(v => { api.config.failureRate = v ? 1 : 0; void engine.trigger(); })} />
         <Toggle label="Duplicate requests" value={api.config.duplicateRequestRate > 0} onChange={set<boolean>(v => { api.config.duplicateRequestRate = v ? 1 : 0; })} />
         <Toggle label="Slow responses (4s)" value={api.config.latencyMs >= 4000} onChange={set<boolean>(v => { api.config.latencyMs = v ? 4000 : 400; })} />
       </Section>

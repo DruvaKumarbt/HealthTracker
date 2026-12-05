@@ -47,7 +47,7 @@ Trade-off accepted: the server can no longer detect that two edits were made wit
 - iOS simulator, after the simplification pass (fresh install, since the schema changed): empty state, add 72.8 (Pending sync, then synced), edit to 72.6 (synced), delete (row disappeared, delete synced).
 
 ## Not verified (be honest in review)
-The failure-injection toggles in the dev panel (503, lost response, duplicates; they are covered by automated tests but were not tapped through by hand), the offline toggle after the rewrite, importing health data after the rewrite, the 3-year data load and scroll smoothness, Android, a real device. The "Device offline" switch did not respond to simulator taps during the session, so the online/offline switch-back was not exercised by hand.
+The failure-injection toggles in the dev panel (offline, slow and duplicates were tapped through by hand later; 503 was changed from a random 30% to always-fail so it is visible; lost response has no toggle and is covered by an automated test only), the offline toggle after the rewrite, importing health data after the rewrite, the 3-year data load and scroll smoothness, Android, a real device. The "Device offline" switch did not respond to simulator taps during the session, so the online/offline switch-back was not exercised by hand.
 
 ## Author review (complete before submitting)
 - [ ] Files/sections I read line by line:
