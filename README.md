@@ -42,7 +42,8 @@ npm run lint      # 0 errors; some style warnings (no-void, inline styles)
 Notes:
 - Open `ios/HealthTracker.xcworkspace` (not the `.xcodeproj`) when using Xcode directly.
 - Only iOS (iPhone 17 simulator) was run. Android code paths exist (op-sqlite and NetInfo are cross-platform) but were not built or tested.
-- First run: Dashboard → **Connect health data** (or Dev panel → *Connect & import*). Use the **Dev panel** tab to simulate offline, 503s, lost responses, duplicate requests, slow responses, provider failure, invalid samples, and to load ~3 years of demo data.
+- **First run starts empty.** The SQLite database lives on the device and is created on first launch; no data ships with the repo and nothing is imported automatically. To see data, either add manual weight entries, or press **Connect and import** at the top of the Dashboard (or **Connect health data** on its empty state). The same import is in the **Dev panel** as **Connect & import last 120 days**. **Provider installed** must be on in the Dev panel (it is by default); otherwise you get "Health app is not available on this device". The mock device samples are generated in code from a fixed seed, so they are repeatable. **Load 3 years of demo data** exercises the large-history case.
+- The **Dev panel** also simulates offline, 503s, lost responses, duplicate requests, slow responses, provider failure and invalid samples. The mock server is in memory and resets on every launch; local data is kept.
 
 ## Architecture overview
 
