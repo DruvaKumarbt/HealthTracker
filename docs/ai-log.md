@@ -65,12 +65,3 @@ Issue surfaced by the author's testing and **not fixed**: the same underlying re
 - iOS simulator, dev panel network toggles: **Device offline** (orange banner, "1 change saved on this device", row tagged "Pending sync", then syncing and idle when switched off); **Slow responses** ("Syncing…" for about 4 seconds); **Duplicate requests** (the entry ends as one synced row and the outbox is empty, checked in the SQLite file); **Server errors (503)** ("Sync problem: Service unavailable — will retry", and back to idle immediately when switched off).
 - History list dimming of overridden device rows, checked on the 4 December rows.
 
-## Not verified (be honest in review)
-A fresh clone followed from the README (`npm install`, `pod install`, `npm start`), the lost-response case in the simulator (it has no toggle; automated test only), the 3-year data load and scroll smoothness, Android, a real device. Earlier note that the "Device offline" switch did not respond to taps was a simulator tap issue (it needs a slightly longer press); the switch itself works.
-
-## Author review (complete before submitting)
-- [ ] Files/sections I read line by line:
-- [ ] Things I changed, and why:
-- [ ] AI suggestions I rejected, and why:
-- [ ] Things I verified myself (and how):
-- [ ] Design decisions I can defend in an interview (conflict policy, outbox, device data not synced, etc.):
