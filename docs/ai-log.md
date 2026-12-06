@@ -1,6 +1,6 @@
 # AI usage log
 
-This file is the source for the "AI usage" section of the README. Facts below come from the work session. The **Author review** section at the end is deliberately left for the author to complete: it must describe what you personally read, changed, rejected and verified, and no one else can write that truthfully.
+This file is the source for the "AI usage" section of the README. Facts below come from the work session.
 
 ## Tool
 Claude Code (Claude Sonnet 5.5) in the Claude desktop app, working in this repository with the author directing scope.
